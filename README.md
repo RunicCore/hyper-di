@@ -61,4 +61,50 @@ console.log(container.getClass(AppService).run())
 - **Explicit disposal & cancellation:** `Container` implements `[Symbol.asyncDispose]()`, and `start()` / `checkStart()` accept `{ signal?: AbortSignalLike }`.
 - **Strict scope rules:** `Scope.DEFAULT` (singleton) and `Scope.TRANSIENT` are supported; `Scope.REQUEST` and transient controllers are consistently refused.
 
+## Why `Scope.REQUEST` Is Refused (and What to Use Instead)
+
+`@hyperts/di` refuses `Scope.REQUEST` at `checkModuleGraph()` / `start()` time before any constructor runs. In request-scoped DI containers (such as NestJS), `Scope.REQUEST` is a frequent source of severe latency, memory, and architecture bugs:
+
+1. **Contagious scope bubbling:** Marking one leaf provider `Scope.REQUEST` silently forces every service, guard, interceptor, and controller that depends on it to become request-scoped too. One leaf annotation can convert half the application graph from singletons into per-request allocations.
+2. **Per-request DI subgraph rebuilds & GC stalls:** Instead of an O(1) singleton lookup, every incoming request creates a new DI context, walks the dependency chain, and instantiates fresh copies of controllers and services. Under load, this adds significant CPU overhead and V8 GC pause spikes to `p99` tail latency.
+3. **Broken multi-realm / immutable container sharing:** A container whose singletons are frozen once at boot cannot allocate new request-scoped provider graphs across worker realms.
+4. **Ambiguous cleanup on aborts and timers:** Request-scoped instances have fragile teardown semantics when clients disconnect mid-stream or background timers outlive a request.
+
+### Scope Comparison
+
+| Scope | Supported | Construction & Lifetime | Graph Contagion |
+| :--- | :--- | :--- | :--- |
+| `Scope.DEFAULT` | Yes | Constructed once at `start()`; O(1) lookup, zero per-request DI allocation. | None |
+| `Scope.TRANSIENT` | Yes | One instance per injection site at `start()`, or a fresh caller-owned instance per explicit `container.resolve(Cls, supplied)` call. | **Stops at singletons** (a singleton injecting a transient provider stays a singleton) |
+| `Scope.REQUEST` | **Refused** | Rebuilds controllers and service chains on every request. | **Bubbles up** every ancestor in the dependency graph |
+
+### Recommended Patterns Instead of `Scope.REQUEST`
+
+- **HTTP servers & microservices (default):** Keep all controllers, guards, interceptors, and services as `Scope.DEFAULT` singletons. Pass request data explicitly via method parameters or a request context object (`ctx`). For ambient framework-only metadata (such as trace IDs or locale), let the framework own a tiny, bounded leaf `AsyncLocalStorage` store (zero references to `req`/`res`/sockets).
+- **Per-call or per-screen fresh state with caller inputs:** Mark only the entry class `Scope.TRANSIENT`, declare caller inputs in `StartOptions.supplied`, and resolve it explicitly where needed:
+
+```ts
+import { Injectable, Module, Scope, describeClass, start } from '@hyperts/di'
+
+const RouteProps = Symbol('RouteProps')
+
+@Injectable({ scope: Scope.TRANSIENT })
+class ScreenModel {
+  readonly props: { readonly id: string }
+
+  constructor(props: { readonly id: string }) {
+    this.props = props
+  }
+}
+describeClass(ScreenModel, { params: [RouteProps] })
+
+@Module({ providers: [ScreenModel] })
+class AppModule {}
+
+const container = await start(AppModule, { supplied: [RouteProps] })
+const model = await container.resolveClass(ScreenModel, new Map([[RouteProps, { id: '42' }]]))
+```
+
+The allocation cost stays strictly at that `resolveClass()` call site—never bubbling into singletons.
+
 See [API.md](./API.md) for the complete reference.
