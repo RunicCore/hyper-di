@@ -534,3 +534,29 @@ test('isToken rejects empty-named TypeId objects', () => {
     (err: unknown) => err instanceof ModuleGraphError && err.problems.some((p) => p.kind === 'invalid'),
   )
 })
+
+test('checkModuleGraph and start reject non-module roots with a clear TypeError', async () => {
+  const invalidRoots: unknown[] = [null, undefined, 42, 'not-a-module', {}, Object.create(null)]
+  for (const bad of invalidRoots) {
+    assert.throws(
+      () => checkModuleGraph(bad as unknown as DynamicModule),
+      (err: unknown) => err instanceof TypeError && /Expected a module class or dynamic module record/.test(err.message),
+    )
+    await assert.rejects(
+      () => start(bad as unknown as DynamicModule),
+      (err: unknown) => err instanceof TypeError && /Expected a module class or dynamic module record/.test(err.message),
+    )
+  }
+})
+
+test('Container.get reports a clean error when given a non-token value from untyped JS', async () => {
+  class EmptyMod {}
+  Module({})(EmptyMod)
+  const container = await start(EmptyMod)
+  try {
+    assert.throws(() => container.get(null as unknown as Token), /No provider offers null/)
+    assert.throws(() => container.get(Object.create(null) as unknown as Token), /No provider offers <invalid token>/)
+  } finally {
+    await container.close()
+  }
+})

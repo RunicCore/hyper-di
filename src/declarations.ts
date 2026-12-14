@@ -168,7 +168,8 @@ export function tokenName(token: Token | ForwardRef): string {
   if (typeof token === 'function') return token.name === '' ? '<anonymous class>' : token.name
   if (typeof token === 'string') return JSON.stringify(token)
   if (typeof token === 'symbol') return String(token)
-  return token.name
+  if (typeof token === 'object' && token !== null && 'name' in token && typeof token.name === 'string') return token.name
+  return token === null ? 'null' : typeof token === 'object' ? '<invalid token>' : String(token)
 }
 
 /**

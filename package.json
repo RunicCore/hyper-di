@@ -24,6 +24,8 @@
     "url": "https://github.com/RunicCore/hyper-di/issues"
   },
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "sideEffects": false,
   "publishConfig": {
     "access": "public"

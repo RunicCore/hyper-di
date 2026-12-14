@@ -135,6 +135,10 @@ export function checkModuleGraph(root: Function | DynamicModule): ModuleGraph {
 
 /** The walk of `checkModuleGraph`, which returns the problems instead of throwing them, so that the problems of lazy graphs can join them. */
 export function inspectModuleGraph(root: Function | DynamicModule, options: InspectOptions = {}): { readonly graph: ModuleGraph; readonly problems: GraphProblem[] } {
+  if (typeof root !== 'function' && !isDynamicModule(root)) {
+    const got = root === null ? 'null' : typeof root === 'object' ? 'object' : String(root)
+    throw new TypeError(`Expected a module class or dynamic module record ({ module: Class }), got ${got}.`)
+  }
   const known = options.known ?? []
   const knownModules = new Set(known)
   const isLazy = options.known !== undefined
