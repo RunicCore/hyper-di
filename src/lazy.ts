@@ -245,8 +245,6 @@ export interface Readiness {
 
 /** Injectable in any provider, as in NestJS. Made by the start, never by a caller. */
 export abstract class LazyModuleLoader {
-  protected constructor() {}
-
   /**
    * Loads the module that `source` gives. `source` is the function that a module lists in `lazyModules`. Rejects with `StartError` (path from the root module) when a
    * constructor or a hook of the lazy module throws, and with `TypeError` when `source` is not listed, the call comes too early, or a hook of a lazy module loads that

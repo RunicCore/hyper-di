@@ -297,6 +297,7 @@ console.log("Restricted-global (browser/worker) VM runtime check passed")
 cat > "$CONSUMER_DIR/check-universal.ts" <<'EOF'
 import {
   Injectable,
+  LazyModuleLoader,
   Module,
   OnModuleDestroy,
   checkModuleGraph,
@@ -339,6 +340,7 @@ export async function boot(signal?: AbortSignalLike): Promise<Container> {
   await checkStart(AppModule, { signal })
   const c = await start(AppModule, { signal })
   void c.getClass(AppService).run()
+  void c.getClass(LazyModuleLoader)
   void bindId
   void diArg
   void typeIdFor

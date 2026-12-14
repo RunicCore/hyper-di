@@ -748,3 +748,49 @@ test('typeIdFor strips Windows drive and virtual: prefixes while preserving stru
   assert.equal(typeIdFor('virtual:di/clock.ts:IClock').name, 'IClock')
   assert.equal(typeIdFor('src/fn.ts:Fn<(x:string)=>void>').name, 'Fn<(x:string)=>void>')
 })
+
+test('LazyModuleLoader satisfies ClassToken for Container.getClass and ModuleRef.getClass', async () => {
+  class LazyM {}
+  Module({})(LazyM)
+  const loadLazy = async () => LazyM
+  class RootMod {}
+  Module({ lazyModules: [loadLazy] })(RootMod)
+
+  const container = await start(RootMod)
+  try {
+    const loader = container.getClass(LazyModuleLoader)
+    assert.ok(loader instanceof LazyModuleLoader)
+    const ref = await loader.load(loadLazy)
+    assert.ok(ref.getClass(LazyModuleLoader, { strict: false }) instanceof LazyModuleLoader)
+  } finally {
+    await container.close()
+  }
+})
+
+test('takeTables rejects closing/closed containers and stale Taken handles', async () => {
+  class Svc {
+    readonly v = 1
+  }
+  describeClass(Svc, {})
+  class RootMod {}
+  Module({ providers: [Svc] })(RootMod)
+
+  const c1 = await start(RootMod)
+  const t1 = takeTables(c1)
+  const t2 = takeTables(c1)
+  // t1 is invalidated by newer t2
+  assert.throws(() => t1.detach(), /stale or already-detached/)
+  // t2 detaches and adopts; neither t1 nor t2 can clobber shared state
+  const live = t2.detach()
+  t2.adopt(live, () => undefined)
+  assert.throws(() => t1.detach(), /stale or already-detached/)
+  assert.throws(() => t2.detach(), /stale or already-detached/)
+  await c1.close()
+
+  // Closing / closed container refuses takeTables() and pre-close Taken.detach()
+  const c2 = await start(RootMod)
+  const preClose = takeTables(c2)
+  await c2.close()
+  assert.throws(() => preClose.detach(), /closing or closed/)
+  assert.throws(() => takeTables(c2), /closing or closed/)
+})

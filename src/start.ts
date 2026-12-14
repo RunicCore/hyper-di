@@ -256,6 +256,10 @@ class StartedContainer extends Container {
   #tables: Tables
   /** In-flight close promise so concurrent `close()` calls coalesce instead of racing hooks. */
   #closing: Promise<void> | undefined
+  /** True once `close()` has begun so `takeTables()` / `Taken.detach()` never snapshot closing or destroyed instances. */
+  #closed = false
+  /** Monotonic generation invalidating earlier un-detached `Taken` handles when `takeTables()` is called again. */
+  #takeGeneration = 0
 
   constructor(parts: Parts, tables: Tables) {
     super()
@@ -327,6 +331,7 @@ class StartedContainer extends Container {
   override close(signal?: string, stop: () => unknown = noStop): Promise<void> {
     if (this.#closing !== undefined) return this.#closing
     if (this.#tables.kind === 'detached') return Promise.reject(new TypeError(detachedError))
+    this.#closed = true
     let settled = false
     const run = (async (): Promise<void> => {
       try {
@@ -359,6 +364,9 @@ class StartedContainer extends Container {
   /** Host bridge (`takeTables`): detaches live instances for freezing/sharing and adopts the frozen copies. */
   #take(): Taken {
     const parts = this.#parts
+    if (this.#closing !== undefined || this.#closed) {
+      throw new TypeError('takeTables was given a container that is closing or closed.')
+    }
     const local = this.#tables
     switch (local.kind) {
       case 'shared':
@@ -413,11 +421,21 @@ class StartedContainer extends Container {
       }
     })
     numbers.clear()
+    const generation = ++this.#takeGeneration
     let state: 'ready' | 'detached' | 'restored' | 'adopted' = 'ready'
     let liveRef: Map<number, Instance> | undefined = live
     return {
       tokens,
       detach: () => {
+        if (this.#closing !== undefined || this.#closed) {
+          throw new TypeError('takeTables was given a container that is closing or closed.')
+        }
+        if (this.#tables.kind !== 'local' || generation !== this.#takeGeneration) {
+          throw new TypeError('takeTables: stale or already-detached Taken handle.')
+        }
+        if (parts.lazy.hasInFlightEnter() || [...parts.lazy.entries.values()].some((entry) => entry.loading !== undefined)) {
+          throw new TypeError(`takeTables: a lazy module of ${parts.root} is loaded already, and its instances were made before sharing. Fix: share before the first lazy load, or load none.`)
+        }
         if (state !== 'ready' || liveRef === undefined) {
           throw new Error('takeTables: container instances cannot be detached in state ' + state)
         }
