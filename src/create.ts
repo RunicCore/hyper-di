@@ -1,0 +1,467 @@
+// Step 4 of the start order: create the providers of the modules, in a fixed schedule.
+//
+// The schedule is the rule of the spec: the modules in the order that the caller gives (by distance), in each module the module class, then
+// the providers in list order, then the controllers; and a provider is made after every provider that it asks for. `ensure(provider)` does the
+// second part: it makes the providers that it asks for first (once each), then the provider itself. When nothing that a provider needs is
+// pending, it is constructed at once, in this call, so the order of constructors is fixed by the schedule and not by timing.
+//
+// An async factory starts when its turn comes and runs beside the rest. A provider that asks for it, directly or through others, waits for
+// the settled value, and is constructed after that. A provider that does not ask for it is not held back.
+//
+// A transient provider is made again for each ask, just before its asker, and has no instance of its own.
+//
+// After the first failure nothing more is recorded: a factory result that arrives later is no instance of this creation (a failed start cleans up what had been made
+// by then, and waits for nothing).
+//
+// `existing` holds the instances that were made before (the root graph, for a lazy module): an ask for one of them gets that object and makes no
+// second one, and `instances` of the result holds only the providers that this call made.
+import { factoryOf, Scope, tokenName } from './declarations.ts'
+import type { ClassToken, Token } from './declarations.ts'
+import { modulePath } from './graph.ts'
+import type { ModuleNode, ProviderNode } from './graph.ts'
+
+/** A hook that failed while a failed start cleaned up: `path` goes from the root module to the hook, `cause` is what it threw. */
+export interface ShutdownFailure {
+  readonly path: readonly string[]
+  readonly cause: unknown
+}
+
+/**
+ * A constructor, a factory or a hook threw, or a hook is declared the wrong way. `path` goes from the root module to the place; `cause` is what was thrown.
+ * `shutdownFailures` holds what the shutdown hooks threw while the failed start cleaned up what had started (see `cleanUpFailedStart`): it never replaces the start error.
+ */
+export class StartError extends Error {
+  readonly path: readonly string[]
+  shutdownFailures: readonly ShutdownFailure[] = []
+
+  constructor(path: readonly string[], message: string, options?: { readonly cause: unknown }) {
+    super(`${message}\n  path: ${path.join(' > ')}`, options)
+    this.name = 'StartError'
+    this.path = path
+  }
+}
+
+/** What a container holds for a provider: any object, as the class of the provider made it. A named type, because the shared form of a container (`@hyperts/di/realms`) types its tables with `Shared<Instance>`. */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface Instance {}
+
+/**
+ * What `get` and a share look in, for the modules of `creation`: the providers and the controllers, as `app.get` of NestJS finds a controller. The one decision of both, so that a controller that `get` gives is in the shared view too.
+ * A controller is in the instance tables like a provider, so a shared container holds its copy.
+ */
+export function lookupNodesOf(creation: readonly ModuleNode[]): readonly ProviderNode[] {
+  return creation.flatMap((node) => [...node.providers, ...node.controllers])
+}
+
+/**
+ * Each token that a provider of `nodes` offers, once, with the number of the one instance that `providerFor` names for it: the one decision of what a view holds. A provider with no number (a transient one, or the loader,
+ * which a share leaves out of `numbered`) has no instance to share, so its tokens are left out.
+ */
+export function sharedTokens(nodes: readonly ProviderNode[], numbered: ReadonlyMap<ProviderNode, number>): { readonly token: Token; readonly index: number }[] {
+  const tokens: { readonly token: Token; readonly index: number }[] = []
+  const seen = new Set<Token>()
+  for (const provider of nodes) {
+    for (const token of provider.explicit === undefined ? provider.offers : [provider.explicit, ...provider.offers]) {
+      if (seen.has(token)) continue
+      seen.add(token)
+      const named = providerFor(nodes, token)
+      const index = numbered.get(named)
+      if (named.scope !== Scope.TRANSIENT && index !== undefined) tokens.push({ token, index })
+    }
+  }
+  return tokens
+}
+
+const REQUEST_SCOPE_ERROR = 'Scope.REQUEST is not supported. Fix: keep the per-request state in a RequestLocal<T> and give the provider the default scope.'
+
+/** Prebuilt O(1) token-to-slot table: maps each token to a dense slot index into `providers` and `instances` (replacing O(N) `providers.find(...)` scans). */
+export interface SlotTable {
+  readonly slots: ReadonlyMap<Token, number>
+  readonly providers: readonly ProviderNode[]
+  readonly instances: unknown[]
+}
+
+/** Builds a dense O(1) token-to-provider map once for `providers`: explicit bindings take precedence over offered tokens, matching `providerFor`. */
+export function buildProviderMap(providers: readonly ProviderNode[]): Map<Token, ProviderNode> {
+  const map = new Map<Token, ProviderNode>()
+  for (const provider of providers) {
+    for (const token of provider.offers) {
+      if (!map.has(token)) map.set(token, provider)
+    }
+  }
+  for (const provider of providers) {
+    if (provider.explicit === undefined) continue
+    const current = map.get(provider.explicit)
+    if (current === undefined || current.explicit !== provider.explicit) map.set(provider.explicit, provider)
+  }
+  return map
+}
+
+/** Builds a dense O(1) `SlotTable` once for a container's lookup providers and instance map. */
+export function buildSlotTable(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>): SlotTable {
+  const slots = new Map<Token, number>()
+  const inst: unknown[] = new Array(providers.length)
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i]
+    if (provider === undefined) continue
+    inst[i] = instances.get(provider)
+    for (const token of provider.offers) {
+      if (!slots.has(token)) slots.set(token, i)
+    }
+  }
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i]
+    if (provider === undefined || provider.explicit === undefined) continue
+    const cur = slots.get(provider.explicit)
+    const curProvider = cur === undefined ? undefined : providers[cur]
+    if (curProvider === undefined || curProvider.explicit !== provider.explicit) slots.set(provider.explicit, i)
+  }
+  return { slots, providers, instances: inst }
+}
+
+function slotLookup(table: SlotTable, token: Token, where = ''): { readonly value: unknown; readonly label: string } {
+  const slot = table.slots.get(token)
+  if (slot === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
+  const found = table.providers[slot]
+  if (found === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
+  if (found.scope === Scope.REQUEST) throw new Error(`${found.label} has ${REQUEST_SCOPE_ERROR}`)
+  if (found.scope === Scope.TRANSIENT) throw new Error(`${found.label} is transient: it has no shared instance, each injection gets its own. Fix: Container.resolve makes one.`)
+  return { value: table.instances[slot], label: found.label }
+}
+
+/** O(1) instance lookup from a prebuilt `SlotTable`. */
+export function getFromSlotTable<T>(table: SlotTable, token: Token, where = ''): T {
+  const found = slotLookup(table, token, where)
+  return tokenValue<T>(found.value, token, found.label, where)
+}
+
+/** O(1) class-token lookup from a prebuilt `SlotTable`, narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+export function getFromSlotTableClass<T>(table: SlotTable, token: ClassToken<T>, where = ''): T {
+  const found = slotLookup(table, token, where)
+  return classTokenValue(found.value, token, found.label, where)
+}
+
+/** The provider of `providers` that `token` names: by its explicit token, else the one that offers it. */
+export function providerFor(providers: readonly ProviderNode[], token: Token, where = ''): ProviderNode {
+  const found = providers.find((provider) => provider.explicit === token) ?? providers.find((provider) => provider.offers.includes(token))
+  if (found === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
+  return found
+}
+
+function providerLookup(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: Token, where = ''): { readonly value: unknown; readonly label: string } {
+  const found = providerFor(providers, token, where)
+  if (found.scope === Scope.REQUEST) throw new Error(`${found.label} has ${REQUEST_SCOPE_ERROR}`)
+  if (found.scope === Scope.TRANSIENT) throw new Error(`${found.label} is transient: it has no shared instance, each injection gets its own. Fix: Container.resolve makes one.`)
+  return { value: instances.get(found), label: found.label }
+}
+
+/** The one instance of a provider of `providers`, by its token (a class, a `provide` token, or an interface that one provider offers). A transient provider has none. */
+export function instanceOf<T>(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: Token, where = ''): T {
+  const found = providerLookup(providers, instances, token, where)
+  return tokenValue<T>(found.value, token, found.label, where)
+}
+
+/** The one instance of a provider of `providers` by its class constructor token, narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+export function instanceOfClass<T>(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: ClassToken<T>, where = ''): T {
+  const found = providerLookup(providers, instances, token, where)
+  return classTokenValue(found.value, token, found.label, where)
+}
+
+export interface Created {
+  readonly instances: Map<ProviderNode, unknown>
+  /** Each instance that a transient provider made, in the order of making. */
+  readonly transientInstances: Map<ProviderNode, unknown[]>
+  readonly moduleInstances: Map<ModuleNode, unknown>
+  /** Runs one user function: a throw becomes the start error with its path, and nothing starts after the first failure. */
+  attempt<T>(path: readonly string[], call: () => T | Promise<T>): Promise<T>
+}
+
+type Factory = (...args: unknown[]) => unknown
+const isFactory = (value: unknown): value is Factory => typeof value === 'function'
+
+/** The `useValue` of a value provider. The graph makes a `value` node only for a record that has it. */
+function useValueOf(entry: unknown): unknown {
+  if (typeof entry === 'object' && entry !== null && 'useValue' in entry) return entry.useValue
+  throw new TypeError('A value provider has no useValue')
+}
+
+/** The `useFactory` of a factory provider. The graph makes a `factory` node only for a record whose `useFactory` is a function. */
+function useFactoryOf(entry: unknown): Factory {
+  if (typeof entry === 'object' && entry !== null && 'useFactory' in entry && isFactory(entry.useFactory)) return entry.useFactory
+  throw new TypeError('A factory provider has no useFactory function')
+}
+
+/** A settled value, boxed: a value that has a `then` method (a class instance) is data here and must never be unwrapped by a promise. */
+interface Box {
+  readonly value: unknown
+}
+type Slot = Box | Promise<Box>
+const isBox = (slot: Slot): slot is Box => !(slot instanceof Promise)
+
+const describeThrown = (thrown: unknown): string => (thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : String(thrown))
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === 'object' || typeof value === 'function') && value !== null && 'then' in value && typeof value.then === 'function'
+
+/**
+ * Drops what a graph holds of the raw entries of `modules`, once their instances exist (the start, a finished lazy load): nothing makes them again, so the graph then holds
+ * no `useValue` object and no factory. The raw entry of each provider goes. A transient provider keeps its entry, because each ask makes another instance.
+ */
+export function releaseProviderEntries(modules: readonly ModuleNode[]): void {
+  for (const node of modules) {
+    for (const provider of [...node.providers, ...node.controllers]) if (provider.scope !== Scope.TRANSIENT) provider.entry = undefined
+  }
+}
+
+/**
+ * Drops the rest of what `releaseProviderEntries` leaves: the export entries of each module (which can be whole provider records), and a dynamic module record gives way to its
+ * class. The walk of a lazy module against these modules reads both, so a start that walks lazy modules at its first load (`lazyEntriesOnDemand`) keeps them.
+ */
+export function releaseModuleEntries(modules: readonly ModuleNode[]): void {
+  for (const node of modules) {
+    node.exportEntries = []
+    if (typeof node.ref !== 'function') node.ref = node.ref.module
+  }
+}
+
+/**
+ * One run of making providers: the schedule state (slots, the first failure, the slots still pending). `existing` holds made instances. `supplied` holds the value that the
+ * caller gives for a provider: an ask for it gets that value, also when it is transient, and nothing makes it.
+ */
+function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: ReadonlyMap<ProviderNode, unknown>) {
+  let failure: StartError | undefined
+  const fail = (path: readonly string[], cause: unknown): never => {
+    failure ??= new StartError(path, `${path[path.length - 1]} of ${path[path.length - 2]} threw: ${describeThrown(cause)}`, { cause })
+    throw failure
+  }
+  const attemptNow = (path: readonly string[], call: () => unknown): unknown => {
+    if (failure !== undefined) throw failure
+    try {
+      return call()
+    } catch (cause) {
+      return fail(path, cause)
+    }
+  }
+  const instances = new Map<ProviderNode, unknown>()
+  const transientInstances = new Map<ProviderNode, unknown[]>()
+  const moduleInstances = new Map<ModuleNode, unknown>()
+  const slots = new Map<ProviderNode, Slot>()
+
+  const place = (provider: ProviderNode, step: string): string[] => [...modulePath(provider.module), provider.label, step]
+
+  function construct(provider: ProviderNode, args: unknown[]): Slot {
+    switch (provider.kind) {
+      case 'value':
+        return { value: useValueOf(provider.entry) }
+      case 'existing':
+        return { value: args[0] }
+      case 'factory': {
+        const path = place(provider, 'factory')
+        const made = attemptNow(path, () => useFactoryOf(provider.entry)(...args))
+        // A factory result that has a `then` is awaited, as NestJS does.
+        return isThenable(made) ? Promise.resolve(made).then((value) => ({ value }), (cause: unknown) => fail(path, cause)) : { value: made }
+      }
+      default: {
+        const { cls } = provider
+        if (cls === undefined) throw new TypeError(`${provider.label} is a ${provider.kind} provider with no class`)
+        const factory = factoryOf(cls)
+        return { value: attemptNow(place(provider, 'constructor'), () => (factory !== undefined ? factory(args) : Reflect.construct(cls, args))) }
+      }
+    }
+  }
+  /** Makes the provider once every ask has settled: at once when none is pending. */
+  function make(provider: ProviderNode, asks: Slot[]): Slot {
+    if (asks.every(isBox)) return construct(provider, asks.map((ask) => ask.value))
+    const values: unknown[] = asks.map((ask) => (isBox(ask) ? ask.value : undefined))
+    const waiting: Promise<void>[] = []
+    for (let i = 0; i < asks.length; i++) {
+      const ask = asks[i]!
+      if (!isBox(ask)) {
+        waiting.push(
+          ask.then((box) => {
+            values[i] = box.value
+          })
+        )
+      }
+    }
+    return Promise.all(waiting).then(() => construct(provider, values))
+  }
+  const askOf = (asked: ProviderNode | null): Slot => {
+    if (asked === null) return { value: undefined }
+    if (supplied.has(asked)) return { value: supplied.get(asked) }
+    return isTransient(asked) ? createTransient(asked) : ensure(asked)
+  }
+  const asksOf = (provider: ProviderNode): Slot[] => provider.resolved.map(askOf)
+  const isTransient = (provider: ProviderNode): boolean => provider.scope === Scope.TRANSIENT
+
+  /** Every slot that is still pending when it is made, also one whose asker then threw: a failed start handles each one's late rejection (see the end of the start). */
+  const pending: Promise<Box>[] = []
+  /** Records the value when the slot settles, and returns the slot. A value that settles after the first failure is not recorded. */
+  function keep(slot: Slot, record: (value: unknown) => void): Slot {
+    if (isBox(slot)) {
+      record(slot.value)
+      return slot
+    }
+    const kept = slot.then((box) => {
+      if (failure === undefined) record(box.value)
+      return box
+    })
+    pending.push(kept)
+    return kept
+  }
+  function ensure(provider: ProviderNode): Slot {
+    let slot = slots.get(provider)
+    if (slot === undefined) {
+      slot = existing.has(provider) ? { value: existing.get(provider) } : keep(make(provider, asksOf(provider)), (value) => instances.set(provider, value))
+      slots.set(provider, slot)
+    }
+    return slot
+  }
+  function createTransient(provider: ProviderNode): Slot {
+    return keep(make(provider, asksOf(provider)), (value) => {
+      const made = transientInstances.get(provider)
+      if (made === undefined) transientInstances.set(provider, [value])
+      else made.push(value)
+    })
+  }
+
+  const created: Created = {
+    instances,
+    transientInstances,
+    moduleInstances,
+    async attempt<T>(path: readonly string[], call: () => T | Promise<T>): Promise<T> {
+      if (failure !== undefined) throw failure
+      try {
+        return await call()
+      } catch (cause) {
+        return fail(path, cause)
+      }
+    },
+  }
+
+  /** Marks every slot still pending as handled: after a failure their late rejections are nobody's. */
+  const quiet = (): void => {
+    for (const slot of pending) slot.catch(() => undefined)
+  }
+  const release = (): void => {
+    slots.clear()
+    pending.length = 0
+  }
+  return { created, attemptNow, ensure, createTransient, quiet, release, settle: () => Promise.all(pending) }
+}
+
+/**
+ * Creates the providers of `modules`, in the order given. Resolves when all are made; rejects with the first `StartError`.
+ * On a failure `onFailure` gets what had been made until then, with the error, and is awaited before the rejection.
+ */
+export async function createProviders(
+  modules: readonly ModuleNode[],
+  existing: ReadonlyMap<ProviderNode, unknown> = new Map(),
+  onFailure?: (made: Created, error: unknown) => Promise<void>,
+): Promise<Created> {
+  const { created, attemptNow, ensure, quiet, release, settle } = newCreation(existing, new Map())
+  try {
+    for (const node of modules) {
+      const cls = typeof node.ref === 'function' ? node.ref : node.ref.module
+      const factory = factoryOf(cls)
+      created.moduleInstances.set(node, attemptNow([...modulePath(node), 'constructor'], () => (factory !== undefined ? factory([]) : Reflect.construct(cls, []))))
+      for (const provider of node.providers) {
+        if (provider.scope === Scope.REQUEST) throw new Error(`${provider.label} has ${REQUEST_SCOPE_ERROR}`)
+        if (provider.scope !== Scope.TRANSIENT) ensure(provider)
+      }
+      for (const controller of node.controllers) {
+        if (controller.scope === Scope.REQUEST) throw new Error(`${controller.label} has ${REQUEST_SCOPE_ERROR}`)
+        ensure(controller)
+      }
+    }
+    await settle()
+    release()
+  } catch (error) {
+    // The first failure is the one reported. The providers that were still waiting are not made (the failure stops them); do not leave their rejections unhandled.
+    quiet()
+    await onFailure?.(created, error)
+    throw error
+  }
+
+  return created
+}
+
+/** Narrows a provider value to `T` via `instanceof token` with no cast, so HyperTS proves the class and keeps it sealed. */
+function classTokenValue<T>(value: unknown, token: ClassToken<T>, label: string, where = ''): T {
+  if (!(value instanceof token)) {
+    throw new TypeError(`${label} for ${tokenName(token)}${where} did not produce an instance of ${tokenName(token)}.`)
+  }
+  return value
+}
+
+/** The value a provider made, as the type its token names. For class constructor tokens, checks `instanceof`; non-class tokens (`TypeId`, string, symbol) retain `value as T` in a plain function because the native core accepts `as T` only as the result of a function that returns `T`, not inside an async function. */
+function tokenValue<T>(value: unknown, token: Token, label: string, where = ''): T {
+  if (typeof token === 'function') {
+    if (!(value instanceof token)) {
+      throw new TypeError(`${label} for ${tokenName(token)}${where} did not produce an instance of ${tokenName(token)}.`)
+    }
+    return value as T
+  }
+  return value as T
+}
+
+async function resolveRaw(
+  providers: readonly ProviderNode[],
+  suppliable: ReadonlyMap<Token, ProviderNode>,
+  existing: ReadonlyMap<ProviderNode, unknown>,
+  token: Token,
+  supplied: ReadonlyMap<Token, unknown>,
+  where = '',
+  providerMap?: ReadonlyMap<Token, ProviderNode>,
+): Promise<{ readonly value: unknown; readonly label: string }> {
+  const provider = providerMap !== undefined ? providerMap.get(token) : providerFor(providers, token, where)
+  if (provider === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
+  if (provider.scope === Scope.REQUEST) throw new Error(`${provider.label} has ${REQUEST_SCOPE_ERROR}`)
+  if (provider.scope !== Scope.TRANSIENT) throw new Error(`${provider.label} is not transient: Container.get gives its one instance.`)
+  const values = new Map<ProviderNode, unknown>()
+  for (const [suppliedToken, value] of supplied) {
+    const node = suppliable.get(suppliedToken)
+    if (node === undefined) throw new Error(`${tokenName(suppliedToken)} is not in the supplied tokens of start(), so resolve cannot give it a value.`)
+    values.set(node, value)
+  }
+  const creation = newCreation(existing, values)
+  try {
+    const made = await creation.createTransient(provider)
+    await creation.settle()
+    return { value: made.value, label: provider.label }
+  } catch (error) {
+    creation.quiet()
+    throw error
+  }
+}
+
+/**
+ * A new instance of the transient provider that `token` names among `providers`, made now for the caller (`Container.resolve` and `ModuleRef.resolve` of a lazy module): its own asks are
+ * made with it (a transient ask gets its own instance too), `existing` holds the instances that were made before, and `supplied` gives the value of a token that `suppliable` maps to its
+ * provider (the tokens that `StartOptions.supplied` named). Nothing keeps the instance: the caller owns it, and no shutdown hook of the container runs for it.
+ */
+export async function resolveByToken<T>(
+  providers: readonly ProviderNode[],
+  suppliable: ReadonlyMap<Token, ProviderNode>,
+  existing: ReadonlyMap<ProviderNode, unknown>,
+  token: Token,
+  supplied: ReadonlyMap<Token, unknown>,
+  where = '',
+  providerMap?: ReadonlyMap<Token, ProviderNode>,
+): Promise<T> {
+  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerMap)
+  return tokenValue<T>(made.value, token, made.label, where)
+}
+
+/** Like `resolveByToken`, for a class constructor token narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+export async function resolveByClass<T>(
+  providers: readonly ProviderNode[],
+  suppliable: ReadonlyMap<Token, ProviderNode>,
+  existing: ReadonlyMap<ProviderNode, unknown>,
+  token: ClassToken<T>,
+  supplied: ReadonlyMap<Token, unknown>,
+  where = '',
+  providerMap?: ReadonlyMap<Token, ProviderNode>,
+): Promise<T> {
+  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerMap)
+  return classTokenValue(made.value, token, made.label, where)
+}

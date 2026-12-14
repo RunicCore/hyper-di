@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "ESNext.Disposable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "experimentalDecorators": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "types": [],
+    "paths": {
+      "node:test": ["./native/standin.ts"],
+      "node:assert/strict": ["./native/standin.ts"]
+    }
+  },
+  "files": [
+    "native/globals.d.ts",
+    "tests/assert_throws.test.ts",
+    "tests/bind.test.ts",
+    "tests/describe_tokens.test.ts",
+    "tests/graph_check.test.ts",
+    "tests/lazy.test.ts",
+    "tests/resolve.test.ts",
+    "tests/shutdown.test.ts",
+    "tests/start_order.test.ts"
+  ]
+}

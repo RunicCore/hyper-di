@@ -1,0 +1,61 @@
+{
+  "name": "@hyperts/di",
+  "version": "0.1.0",
+  "description": "Zero-dependency NestJS-shaped DI container for Web, Node.js, and HyperTS: whole-graph checks before construction and O(1) dense slot lookups.",
+  "keywords": [
+    "di",
+    "dependency-injection",
+    "ioc",
+    "container",
+    "typescript",
+    "hyperts",
+    "nodejs",
+    "web",
+    "esm"
+  ],
+  "author": "ExprtLabs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RunicCore/hyper-di.git"
+  },
+  "homepage": "https://github.com/RunicCore/hyper-di#readme",
+  "bugs": {
+    "url": "https://github.com/RunicCore/hyper-di/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "API.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "native": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./internal": {
+      "native": "./src/internal.ts",
+      "types": "./dist/internal.d.ts",
+      "default": "./dist/internal.js"
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/fix-dts-extensions.mjs",
+    "prepublishOnly": "npm run build",
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.native.json",
+    "test": "npm run -s check && node --test tests/assert_throws.test.ts tests/bind.test.ts tests/describe_tokens.test.ts tests/eco7.test.ts tests/graph_check.test.ts tests/lazy.test.ts tests/resolve.test.ts tests/shutdown.test.ts tests/start_order.test.ts native/standin.test.ts",
+    "verify:pack": "bash test/packaging/verify-pack.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "7.1.0-beta"
+  }
+}
