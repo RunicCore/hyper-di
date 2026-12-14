@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src", "tests", "native/standin.test.ts"]
+  "include": ["src", "golem", "tests", "native/standin.test.ts"]
 }

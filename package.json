@@ -33,10 +33,20 @@
   "files": [
     "dist",
     "src",
+    "golem-schema.json",
     "README.md",
     "API.md",
     "LICENSE"
   ],
+  "golem": {
+    "apiVersion": 2,
+    "block": "di",
+    "plan": "./golem/plan",
+    "extensions": {
+      "hyperts": "./golem/extension"
+    },
+    "schema": "./golem-schema.json"
+  },
   "exports": {
     ".": {
       "native": "./src/index.ts",
@@ -47,16 +57,35 @@
       "native": "./src/internal.ts",
       "types": "./dist/internal.d.ts",
       "default": "./dist/internal.js"
+    },
+    "./golem/plan": {
+      "types": "./dist/golem/plan.d.ts",
+      "import": "./dist/golem/plan.js",
+      "default": "./dist/golem/plan.js"
+    },
+    "./golem/extension": {
+      "types": "./dist/golem/rewrite-participant.d.ts",
+      "import": "./dist/golem/rewrite-participant.js",
+      "default": "./dist/golem/rewrite-participant.js"
+    }
+  },
+  "peerDependencies": {
+    "@exprtlabs/golem": ">=1.2.0 <2"
+  },
+  "peerDependenciesMeta": {
+    "@exprtlabs/golem": {
+      "optional": true
     }
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/fix-dts-extensions.mjs",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.golem.json && node scripts/fix-dts-extensions.mjs",
     "prepublishOnly": "npm run build",
-    "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.native.json",
-    "test": "npm run -s check && node --test tests/assert_throws.test.ts tests/bind.test.ts tests/describe_tokens.test.ts tests/eco7.test.ts tests/fix_dts.test.mjs tests/golem_bridge_and_edge.test.ts tests/graph_check.test.ts tests/lazy.test.ts tests/resolve.test.ts tests/shutdown.test.ts tests/start_order.test.ts native/standin.test.ts",
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.golem.json --noEmit && tsc -p tsconfig.native.json",
+    "test": "npm run -s build && npm run -s check && node --test tests/assert_throws.test.ts tests/bind.test.ts tests/describe_tokens.test.ts tests/eco7.test.ts tests/fix_dts.test.mjs tests/golem_bridge_and_edge.test.ts tests/golem_plugin.test.ts tests/graph_check.test.ts tests/lazy.test.ts tests/resolve.test.ts tests/shutdown.test.ts tests/start_order.test.ts native/standin.test.ts",
     "verify:pack": "bash test/packaging/verify-pack.sh"
   },
   "devDependencies": {
+    "@exprtlabs/golem": "^1.2.0",
     "@types/node": "^24.19.2",
     "typescript": "7.1.0-beta"
   }
