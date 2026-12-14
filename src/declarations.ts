@@ -23,7 +23,7 @@
 //   own parameters whose ancestor takes parameters is a start error: the container cannot see whether its constructor passes them on.
 // `@Inject(TOKEN)` replaces the token of one parameter, `@Optional()` marks one parameter as optional.
 
-/** The identity of one type. The same shape as `TypeId` of the HyperTS library (`core/hyperts/index.ts`): two reads of one type give one object, and `===` tells. */
+/** The identity of one type: two reads of one type give one object, and `===` tells. */
 export interface TypeId {
   readonly name: string
 }
@@ -31,6 +31,41 @@ export interface TypeId {
 const typeIds = new Map<string, TypeId>()
 const typeIdKeys = new WeakMap<TypeId, string>()
 const genericBases = new WeakMap<object, Function>()
+
+/** Strips `<path>:` prefixes from each `<`, `>`, `,`-delimited segment of a build-emitted TypeId key without ad-hoc regexes. */
+function formatTypeIdName(key: string): string {
+  const parts: string[] = []
+  let segmentStart = 0
+  let colonInSegment = -1
+  let braceDepth = 0
+  for (let i = 0; i <= key.length; i++) {
+    const ch = i < key.length ? key.charCodeAt(i) : -1
+    if (ch === 123) {
+      // '{'
+      braceDepth += 1
+      continue
+    }
+    if (ch === 125 && braceDepth > 0) {
+      // '}'
+      braceDepth -= 1
+      continue
+    }
+    if (ch === 58 && braceDepth === 0 && colonInSegment === -1) {
+      // ':' at brace depth 0 — strip `<file-path>:` prefix while preserving structural `{a:number}` colons
+      colonInSegment = i
+      continue
+    }
+    if (braceDepth === 0 && (ch === 60 || ch === 62 || ch === 44 || ch === -1)) {
+      // '<', '>', ',', or EOF
+      const from = colonInSegment >= 0 ? colonInSegment + 1 : segmentStart
+      parts.push(key.slice(from, i))
+      if (ch !== -1) parts.push(key.charAt(i))
+      segmentStart = i + 1
+      colonInSegment = -1
+    }
+  }
+  return parts.join('')
+}
 
 /**
  * The `TypeId` of one key, the same object for the same key. The build writes the call and never a user: the key is the identity of the type
@@ -45,7 +80,7 @@ export function typeIdFor(key: string, base?: Function): TypeId {
   let id = typeIds.get(key)
   if (id === undefined) {
     // The name of a message: the declared names, with no paths: `a/clock.ts:Clock<b/user.ts:User>` reads `Clock<User>`.
-    id = Object.freeze({ name: key.replace(/[^<>,]*:/g, '') })
+    id = Object.freeze({ name: formatTypeIdName(key) })
     typeIds.set(key, id)
     typeIdKeys.set(id, key)
   }
@@ -123,7 +158,7 @@ export function isForwardRef(value: unknown): value is ForwardRef {
 export function isToken(value: unknown): value is Token {
   if (typeof value === 'function' || typeof value === 'symbol') return true
   if (typeof value === 'string') return value !== ''
-  return typeof value === 'object' && value !== null && 'name' in value && typeof value.name === 'string' && !isForwardRef(value)
+  return typeof value === 'object' && value !== null && 'name' in value && typeof value.name === 'string' && value.name !== '' && !isForwardRef(value)
 }
 
 export function tokenName(token: Token | ForwardRef): string {
@@ -142,30 +177,30 @@ export function tokenName(token: Token | ForwardRef): string {
 export type LazyModuleSource = () => Promise<Function | DynamicModule> | Function | DynamicModule
 
 export interface ModuleMetadata {
-  readonly imports?: readonly unknown[]
-  readonly providers?: readonly unknown[]
-  readonly controllers?: readonly unknown[]
-  readonly exports?: readonly unknown[]
+  readonly imports?: readonly unknown[] | undefined
+  readonly providers?: readonly unknown[] | undefined
+  readonly controllers?: readonly unknown[] | undefined
+  readonly exports?: readonly unknown[] | undefined
   /** The functions that this module (or a module that it provides to) later gives to `LazyModuleLoader.load`: the start check walks each. Not in NestJS, which cannot check a lazy module before it loads. */
-  readonly lazyModules?: readonly LazyModuleSource[]
+  readonly lazyModules?: readonly LazyModuleSource[] | undefined
 }
 
 /** What a `forRoot` or `register` function returns: an ordinary record. */
 export interface DynamicModule extends ModuleMetadata {
   readonly module: Function
-  readonly global?: boolean
+  readonly global?: boolean | undefined
 }
 
 export interface InjectableOptions {
-  readonly scope?: ScopeValue
+  readonly scope?: ScopeValue | undefined
 }
 
 export interface ClassDescription {
   /** Left out: the class has no constructor of its own and takes the parameters of its base class. `undefined` in a place: the parameter has `@Inject(TOKEN)`. */
-  readonly params?: readonly (Token | ForwardRef | undefined)[]
-  readonly provides?: readonly Token[]
-  readonly factory?: (args: readonly unknown[]) => unknown
-  readonly hooks?: readonly string[]
+  readonly params?: readonly (Token | ForwardRef | undefined)[] | undefined
+  readonly provides?: readonly Token[] | undefined
+  readonly factory?: ((args: readonly unknown[]) => unknown) | undefined
+  readonly hooks?: readonly string[] | undefined
 }
 
 interface ClassData {
@@ -197,12 +232,16 @@ function dataOf(cls: Function): ClassData {
 
 /** Detects a TC39 Stage 3 decorator context object `(value, context)` alongside legacy decorators. */
 function isStage3Context(context: unknown): context is { readonly kind: string; readonly name?: string | symbol } {
-  return typeof context === 'object' && context !== null && 'kind' in context && typeof (context as { readonly kind: unknown }).kind === 'string'
+  return typeof context === 'object' && context !== null && 'kind' in context && typeof context.kind === 'string'
 }
 
 function needClass(call: string, target: unknown, context?: unknown): Function {
-  if (isStage3Context(context) && context.kind !== 'class') {
-    throw new TypeError(`${call} decorates a class, got Stage 3 ${context.kind}`)
+  if (context !== undefined) {
+    if (isStage3Context(context)) {
+      if (context.kind !== 'class') throw new TypeError(`${call} decorates a class, got Stage 3 ${context.kind}`)
+    } else {
+      throw new TypeError(`${call} decorates a class, got non-class decorator context`)
+    }
   }
   if (typeof target !== 'function') throw new TypeError(`${call} decorates a class, got ${typeof target}`)
   return target
@@ -276,15 +315,19 @@ export function factoryOf(cls: Function): ((args: readonly unknown[]) => unknown
   return classes.get(cls)?.description?.factory
 }
 
-/** Lifecycle hook method names declared on `cls` and its base classes when every class on the chain recorded `hooks`; `undefined` if any class on the chain is undescribed. */
-export function hooksOf(cls: Function): readonly string[] | undefined {
+/** Lifecycle hook method names declared across `cls` and its base classes, plus whether every class on the chain recorded `hooks`. */
+export function hooksOf(cls: Function): { readonly hooks: ReadonlySet<string>; readonly complete: boolean } {
   const hooks = new Set<string>()
+  let complete = true
   for (const at of chainOf(cls)) {
     const described = classes.get(at)?.description?.hooks
-    if (described === undefined) return undefined
-    for (const name of described) hooks.add(name)
+    if (described === undefined) {
+      complete = false
+    } else {
+      for (const name of described) hooks.add(name)
+    }
   }
-  return [...hooks]
+  return { hooks, complete }
 }
 
 export function moduleMetadataOf(cls: Function): ModuleMetadata | undefined {

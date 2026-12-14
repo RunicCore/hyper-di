@@ -1,4 +1,4 @@
-// The stand-in for `node:test` and `node:assert/strict` of the native build (T-1923a): the test files of this package keep the real modules under Node,
+// The stand-in for `node:test` and `node:assert/strict` of the native build: the test files of this package keep the real modules under Node,
 // and `tsconfig.native.json` maps both names to this file. It must fail on every failed test and failed assertion, and run each test once, as Node does.
 // What an assertion cannot compare is a failure, never a pass.
 
@@ -25,7 +25,7 @@ export function test(name: string, body: () => void | Promise<void>): void {
 async function run(name: string, body: () => void | Promise<void>): Promise<void> {
   running = name
   // The count of the tests of the file, written before the first one runs: the file's top level has ended, so every registration is in. The native process runs no code when its event loop empties
-  // (`process.on('exit')` is not built), so a test that never settles ends the program with exit 0 and no summary; the reader of the output (scripts/di-native-run.ts) compares this line with the
+  // (`process.on('exit')` is not built), so a test that never settles ends the program with exit 0 and no summary; native test runners compare this line with the
   // number of the last settled test.
   if (passed + failed === 0) console.log(`# registered ${registered}`)
   try {

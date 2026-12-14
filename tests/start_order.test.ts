@@ -15,6 +15,12 @@ interface PartOptions {
   readonly scope?: ScopeValue
 }
 
+function pick<T>(box: Record<string, T>, name: string): T {
+  const cls = box[name]
+  if (cls === undefined) throw new Error(`missing class ${name}`)
+  return cls
+}
+
 /** A class that logs its name when constructed and `init NAME` / `boot NAME` from its hooks, and keeps the arguments it was given. */
 function part(log: string[], name: string, options: PartOptions = {}) {
   // A hook method exists only on the class that the options ask for, so the class is picked here: the compiled class has no prototype to add a method to afterwards.
@@ -28,11 +34,11 @@ function part(log: string[], name: string, options: PartOptions = {}) {
   const cls =
     options.init === true
       ? options.boot === true
-        ? { [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } onApplicationBootstrap() { log.push(`boot ${name}`) } } }[name]
-        : { [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } } }[name]
+        ? pick({ [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } onApplicationBootstrap() { log.push(`boot ${name}`) } } }, name)
+        : pick({ [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } } }, name)
       : options.boot === true
-        ? { [name]: class extends Part { onApplicationBootstrap() { log.push(`boot ${name}`) } } }[name]
-        : { [name]: class extends Part {} }[name]
+        ? pick({ [name]: class extends Part { onApplicationBootstrap() { log.push(`boot ${name}`) } } }, name)
+        : pick({ [name]: class extends Part {} }, name)
   const provides: Token[] = []
   if (options.init === true) provides.push(OnModuleInit)
   if (options.boot === true) provides.push(OnApplicationBootstrap)
@@ -581,7 +587,7 @@ test('a hook method on a class, a module class or a useClass provider that does 
     caught.problems.map((problem) => `${problem.kind}: ${problem.path.join(' > ')}`),
     ['refused: AppModule > Forgetful > onModuleInit', 'refused: AppModule > Symbol(db) > onApplicationBootstrap', 'refused: AppModule > FeatureModule > onModuleInit'],
   )
-  assert.match(caught.problems[0].message, /Forgetful has an onModuleInit method but does not implement OnModuleInit.*Fix: add OnModuleInit to its implements clause/)
+  assert.match(caught.problems[0]?.message ?? '', /Forgetful has an onModuleInit method but does not implement OnModuleInit.*Fix: add OnModuleInit to its implements clause/)
   assert.deepEqual(log, [])
 })
 
@@ -603,8 +609,8 @@ test('a useClass provider bound to a type its class does not offer is refused wi
     caught.problems.map((problem) => `${problem.kind}: ${problem.path.join(' > ')}`),
     ['invalid: AppModule > IClock', 'invalid: AppModule > Shared', 'missing: AppModule > Lonely > parameter 0 (Symbol(nobody))'],
   )
-  assert.match(caught.problems[0].message, /IClock is bound to the class Stranger, which does not offer it/)
-  assert.match(caught.problems[1].message, /Shared is bound to the class Stranger, which does not offer it/)
+  assert.match(caught.problems[0]?.message ?? '', /IClock is bound to the class Stranger, which does not offer it/)
+  assert.match(caught.problems[1]?.message ?? '', /Shared is bound to the class Stranger, which does not offer it/)
   assert.deepEqual(log, [])
 })
 

@@ -1,10 +1,10 @@
-// Lazy modules (T-2009). `LazyModuleLoader.load(() => import(...))` is NestJS's way to add a module after the start; the graph cannot see into that
+// Lazy modules. `LazyModuleLoader.load(() => import(...))` is NestJS's way to add a module after the start; the graph cannot see into that
 // arrow function, so a module lists the same function in `lazyModules`, and `load` takes that function.
 //
 // The start check (`inspectLazyModules`) calls each listed function once, awaits the module that it gives and walks it against the root graph, so a
 // missing provider in a lazy module stops the start before any constructor runs. The lazy module is a child scope of the root: an import of a module
 // that is in the root graph is that module itself, and the providers of the root that a lazy provider asks for are the root's existing instances.
-// A start that the build checked (`StartOptions.lazyChecked`: the UI build ran `checkStart` over the same classes in Node) calls no listed function: `lazyEntriesOnDemand`
+// A start that the build checked (`StartOptions.lazyChecked`: the build ran `checkStart` over the same classes) calls no listed function: `lazyEntriesOnDemand`
 // makes the entry of a function at its first `load`, which walks the module that the function gives against the graphs that exist then.
 //
 // `load` makes the providers of the modules that are new in the lazy graph (`createProviders` with the instances made before), runs their start hooks, and keeps
@@ -26,19 +26,18 @@
 // constructor that loads its own module under its own build is refused in `load`: through its bound loader as a self-load, through the root loader by the build check.
 //
 // Known limits of the wait record:
-// - A load through the root loader is not tracked (trade-off T-2112a): it records no wait, so a circle of waits that goes through it is not seen and its loads hang.
+// - A load through the root loader is not tracked: it records no wait, so a circle of waits that goes through it is not seen and its loads hang.
 //   Only the load of a module from a constructor under its own build is refused there.
-// - An unawaited load in a hook or constructor counts as a wait (T-2112b): the module is recorded as waiting until that load ends, so a load that the hook
+// - An unawaited load in a hook or constructor counts as a wait: the module is recorded as waiting until that load ends, so a load that the hook
 //   starts and forgets can be refused as part of a circle that the hook never waited on.
 //
-// Loads on a channel (T-2397): `start(root, { loads })` makes the loader of every provider a send end only (`LazyLoadSender`); the lazy state stays on the main realm,
-// where `serveLoads` takes each request from the receive end and runs it on a loader of the local form, as a load at level 1. A caller on any realm, the main one too,
-// so goes the same way. The channel is `loads`; its ends and the request belong to this file, so `@hyperts/di` imports nothing of a threads library.
+// Loads on a channel: `start(root, { loads })` makes the loader of every provider a send end only (`LazyLoadSender`); the lazy state stays on the main realm,
+// where `serveLoads` takes each request from the receive end and runs it on a loader of the local form. A caller on any realm, the main one too,
+// goes the same way. The channel types belong to this file so `@hyperts/di` imports nothing of a threads library.
 // A channel loader refuses a call before its providers exist on its own, with the text of the scope form, because it can read no state: its maker sets `Readiness.ready`.
-// Readiness is an object that the loader holds (and its maker keeps) because the freeze of a shared container copies the loader, and a copy must be ready too; a static block would
-// hide a private field for a function of the file, and the threads rules refuse a static block.
+// Readiness is an object that the loader holds (and its maker keeps) because a shared host copy must be ready too without relying on static blocks.
 //
-// A failed start (T-2107, T-2129): once its cleanup begins, `load` is refused by name (`LazyScope.refused`), through any loader and also for a module that was loaded before:
+// A failed start: once its cleanup begins, `load` is refused by name (`LazyScope.refused`), through any loader and also for a module that was loaded before:
 // a load made now would never be closed. A load that was in flight when the cleanup began is not refused: the cleanup waits for it and closes it. A lazy hook of such a
 // load that loads another module is refused too, and its own load then fails and cleans up, unless the hook catches the refusal.
 //
@@ -46,14 +45,25 @@
 // - The cleanup waits for every lazy load in flight before it closes them, with no time limit: a lazy hook that waits on something only a healthy root
 //   gives keeps the start pending.
 //
-// Known limits of `close` (T-2397): it refuses new loads and waits for the loads in flight, with no time limit, before it runs the shutdown hooks.
+// Known limits of `close`: it refuses new loads and waits for the loads in flight, with no time limit, before it runs the shutdown hooks.
 // - A lazy hook that awaits `container.close()` makes `close` wait for ever: the load that the hook belongs to is in flight, and `close` waits for it.
 // - A constructor that calls `close()` synchronously inside its own lazy build is not waited for: the load is recorded after its constructors have returned, so that
 //   `close` runs while the build is under way and misses the instances that the build makes.
-import { Scope, moduleMetadataOf, tokenName } from './declarations.ts'
+import { isToken, moduleMetadataOf, Scope, tokenName } from './declarations.ts'
 import type { ClassToken, DynamicModule, LazyModuleSource, Token } from './declarations.ts'
-import { createProviders, instanceOf, instanceOfClass, releaseModuleEntries, releaseProviderEntries, resolveByClass, resolveByToken } from './create.ts'
-import type { Created } from './create.ts'
+import {
+  buildProviderLookup,
+  buildSlotTable,
+  createProviders,
+  getFromSlotTable,
+  getFromSlotTableClass,
+  lookupNodesOf,
+  releaseModuleEntries,
+  releaseProviderEntries,
+  resolveByClass,
+  resolveByToken,
+} from './create.ts'
+import type { Created, ProviderLookup, SlotTable } from './create.ts'
 import { ModuleGraphError, inspectModuleGraph, isDynamicModule, modulePath } from './graph.ts'
 import type { GraphProblem, ModuleGraph, ModuleNode, ProviderNode } from './graph.ts'
 import { cleanUpFailedStart, runStartHooks } from './lifecycle.ts'
@@ -68,9 +78,9 @@ export abstract class ModuleRef {
    * The instance of the provider that `token` names, as `ModuleRef.get` of NestJS: by default (`strict: true`) only in the providers of the lazy module itself, and
    * a token that it does not offer throws. `{ strict: false }` looks in the whole graph that the lazy module resolves against: the root graph and its own modules.
    */
-  abstract get<T = unknown>(token: Token, options?: { readonly strict?: boolean }): T
+  abstract get<T = unknown>(token: Token, options?: { readonly strict?: boolean | undefined }): T
   /** Like `get`, for a class constructor token narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
-  abstract getClass<T>(token: ClassToken<T>, options?: { readonly strict?: boolean }): T
+  abstract getClass<T>(token: ClassToken<T>, options?: { readonly strict?: boolean | undefined }): T
   /**
    * A new instance of the transient provider of the lazy module itself that `token` names, as `Container.resolve` makes one for the root: its parameters come from the lazy module, its imports
    * and the root, and `supplied` gives the value of a token that `StartOptions.supplied` named. The caller owns the instance: `close` runs no hook of it.
@@ -121,26 +131,28 @@ function refusalText(refusal: LoadRefusal): string {
 /** What the start gives the loader when the root providers are made. */
 export interface LazyScope {
   /** The name of the root module of a start that failed, set when its cleanup begins: `load` is refused from then on. */
-  refused?: LoadRefusal
-  ready?: {
-    /** The lazy entries of the start: those that it made, and the way to make the rest at a load (`enter` gives `undefined` for every function when the start called them all). */
-    readonly lazy: LazyEntries
-    /** The instances of the root, then those of each lazy load that finished. */
-    readonly instances: Map<ProviderNode, unknown>
-    /** The providers of the tokens that `StartOptions.supplied` named: what a `resolve` gives a value to. */
-    readonly supplied: ReadonlyMap<Token, ProviderNode>
-    /** What `close` runs for each lazy load that finished, in the order that they finished (the plan of the root is the start's own). */
-    readonly shutdown: ShutdownPlan[]
-    /** Set by the share step of a port that `lazyPort` made: keeps what a lazy load made, frozen, in place of the instances themselves. */
-    keep?: KeepLoad
-  }
-  /** Set by a port that `lazyPort` made (`portAttach`): `close` and a failed start (a provider constructor or a start hook) end the port, and a share calls `sharePort` with the copies and the `ready` of the start, in place of refusing the later loads. */
-  endPort?: () => void
-  sharePort?: (copies: ReadonlyMap<ProviderNode, unknown>, ready: NonNullable<LazyScope['ready']>) => void
+  refused?: LoadRefusal | undefined
+  ready?:
+    | {
+        /** The lazy entries of the start: those that it made, and the way to make the rest at a load (`enter` gives `undefined` for every function when the start called them all). */
+        readonly lazy: LazyEntries
+        /** The instances of the root, then those of each lazy load that finished. */
+        readonly instances: Map<ProviderNode, unknown>
+        /** The providers of the tokens that `StartOptions.supplied` named: what a `resolve` gives a value to. */
+        readonly supplied: ReadonlyMap<Token, ProviderNode>
+        /** What `close` runs for each lazy load that finished, in the order that they finished (the plan of the root is the start's own). */
+        readonly shutdown: ShutdownPlan[]
+        /** Set by a host multi-realm port bridge (`@hyperts/di/internal`): keeps what a lazy load made, frozen, in place of the instances themselves. */
+        keep?: KeepLoad | undefined
+      }
+    | undefined
+  /** Set by a host port bridge (`portAttach`): `close` and a failed start end the port, and a share calls `sharePort` with the copies and the `ready` of the start. */
+  endPort?: (() => void) | undefined
+  sharePort?: ((copies: ReadonlyMap<ProviderNode, unknown>, ready: NonNullable<LazyScope['ready']>) => void) | undefined
 }
 
 /**
- * What a lazy load after a share keeps in `ready` (`LazyScope['ready'].keep`, set by the share step of the port, which holds `ready`): the copies of what the load of `source` made, and the plan that closes them. It throws by name,
+ * What a lazy load after a share keeps in `ready` (`LazyScope['ready'].keep`, set by a host port bridge): the copies of what the load of `source` made, and the plan that closes them. It throws by name,
  * after the load was cleaned up, when any part of the keep step fails (a token with no view key, the freeze).
  */
 export type KeepLoad = (load: FinishedLoad) => Promise<void>
@@ -153,7 +165,7 @@ export interface FinishedLoad {
   readonly plan: ShutdownPlan
 }
 
-/** How a port attaches its steps to the scope of the start that serves it: the loop of `serveLoads`, and the steps at close, at the share and at each later load. `lazyPort` (lazy-port.ts) sets it; a start with a port that has none refuses it by name, and a start with no port calls none of that code. */
+/** How a host multi-realm port attaches its steps to the scope of the start that serves it (`@hyperts/di/internal`); a start with a port that has none refuses it by name, and a start with no port calls none of that code. */
 export const portAttach = new WeakMap<LazyPort, (scope: LazyScope) => void>()
 
 /** The answer to a load request: the module, or the error that the load threw. */
@@ -304,7 +316,14 @@ export class LazyModuleLoader {
       const chain = waitChain(entry, caller)
       if (chain !== undefined) {
         const hops = [caller, entry, ...chain.slice(1)]
-        const steps = hops.slice(0, -1).map((from, index) => `a hook or constructor of ${from.graph.root.name} loads ${hops[index + 1]!.graph.root.name}`)
+        const steps: string[] = []
+        for (let index = 0; index < hops.length - 1; index++) {
+          const from = hops[index]
+          const next = hops[index + 1]
+          if (from !== undefined && next !== undefined) {
+            steps.push(`a hook or constructor of ${from.graph.root.name} loads ${next.graph.root.name}`)
+          }
+        }
         throw new TypeError(
           `A${steps.join(', and ').slice(1)}: ${hops.length === 3 ? 'each load waits for the other' : 'each load waits for the next one, in a circle'}. Fix: load one of them after the other's load finishes.`,
         )
@@ -330,8 +349,8 @@ export class LazyModuleLoader {
       return await entry.loading
     } finally {
       if (waiting) {
-        const left = caller.waits.get(entry)! - 1
-        if (left === 0) caller.waits.delete(entry)
+        const left = (caller.waits.get(entry) ?? 1) - 1
+        if (left <= 0) caller.waits.delete(entry)
         else caller.waits.set(entry, left)
       }
     }
@@ -376,45 +395,57 @@ export class LazyModuleLoader {
     releaseProviderEntries(order.creation)
     ready.lazy.releaseModules(order.creation)
     entry.loaded = true
-    const own = entry.graph.root.providers
-    const wide = [...entry.graph.modules, ...entry.known].flatMap((node) => node.providers)
-    return new LoadedModule(entry.graph.root.name, own, wide, ready)
+    const ownSlots = buildSlotTable(lookupNodesOf([entry.graph.root]), ready.instances)
+    const wideSlots = buildSlotTable(lookupNodesOf([...entry.graph.modules, ...entry.known]), ready.instances)
+    const ownProviderLookup = buildProviderLookup(entry.graph.root.providers)
+    return new LoadedModule(entry.graph.root.name, entry.graph.root.providers, ownSlots, wideSlots, ownProviderLookup, ready)
   }
 }
 
-/** The `ModuleRef` of one lazy module. A class, so that its generic methods are declarations (the threads rules refuse a generic literal that implements a generic place). */
+/** The `ModuleRef` of one lazy module. A class, so that its generic methods are declarations. */
 class LoadedModule extends ModuleRef {
   readonly #name: string
-  readonly #own: readonly ProviderNode[]
-  readonly #wide: readonly ProviderNode[]
+  readonly #ownProviders: readonly ProviderNode[]
+  readonly #ownSlots: SlotTable
+  readonly #wideSlots: SlotTable
+  readonly #ownProviderLookup: ProviderLookup
   readonly #ready: NonNullable<LazyScope['ready']>
 
-  constructor(name: string, own: readonly ProviderNode[], wide: readonly ProviderNode[], ready: NonNullable<LazyScope['ready']>) {
+  constructor(
+    name: string,
+    ownProviders: readonly ProviderNode[],
+    ownSlots: SlotTable,
+    wideSlots: SlotTable,
+    ownProviderLookup: ProviderLookup,
+    ready: NonNullable<LazyScope['ready']>,
+  ) {
     super()
     this.#name = name
-    this.#own = own
-    this.#wide = wide
+    this.#ownProviders = ownProviders
+    this.#ownSlots = ownSlots
+    this.#wideSlots = wideSlots
+    this.#ownProviderLookup = ownProviderLookup
     this.#ready = ready
   }
 
-  get<T = unknown>(token: Token, options: { readonly strict?: boolean } = {}): T {
+  override get<T = unknown>(token: Token, options: { readonly strict?: boolean | undefined } = {}): T {
     return options.strict === false
-      ? instanceOf<T>(this.#wide, this.#ready.instances, token, ' in the graph of the lazy module')
-      : instanceOf<T>(this.#own, this.#ready.instances, token, ` in ${this.#name}. Fix: ask with { strict: false } to look in the whole graph that it resolves against`)
+      ? getFromSlotTable<T>(this.#wideSlots, token, ' in the graph of the lazy module')
+      : getFromSlotTable<T>(this.#ownSlots, token, ` in ${this.#name}. Fix: ask with { strict: false } to look in the whole graph that it resolves against`)
   }
 
-  getClass<T>(token: ClassToken<T>, options: { readonly strict?: boolean } = {}): T {
+  override getClass<T>(token: ClassToken<T>, options: { readonly strict?: boolean | undefined } = {}): T {
     return options.strict === false
-      ? instanceOfClass(this.#wide, this.#ready.instances, token, ' in the graph of the lazy module')
-      : instanceOfClass(this.#own, this.#ready.instances, token, ` in ${this.#name}. Fix: ask with { strict: false } to look in the whole graph that it resolves against`)
+      ? getFromSlotTableClass(this.#wideSlots, token, ' in the graph of the lazy module')
+      : getFromSlotTableClass(this.#ownSlots, token, ` in ${this.#name}. Fix: ask with { strict: false } to look in the whole graph that it resolves against`)
   }
 
-  resolve<T = unknown>(token: Token, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
-    return resolveByToken<T>(this.#own, this.#ready.supplied, this.#ready.instances, token, supplied, ` in ${this.#name}`)
+  override resolve<T = unknown>(token: Token, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+    return resolveByToken<T>(this.#ownProviders, this.#ready.supplied, this.#ready.instances, token, supplied, ` in ${this.#name}`, this.#ownProviderLookup)
   }
 
-  resolveClass<T>(token: ClassToken<T>, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
-    return resolveByClass(this.#own, this.#ready.supplied, this.#ready.instances, token, supplied, ` in ${this.#name}`)
+  override resolveClass<T>(token: ClassToken<T>, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+    return resolveByClass(this.#ownProviders, this.#ready.supplied, this.#ready.instances, token, supplied, ` in ${this.#name}`, this.#ownProviderLookup)
   }
 }
 
@@ -456,7 +487,7 @@ export async function serveLoads(receiver: LazyLoadReceiver, scope: LazyScope): 
 async function answerLoad(request: LazyLoadRequest, scope: LazyScope): Promise<void> {
   const caller = request.from === undefined ? undefined : scope.ready?.lazy.entries.get(request.from)
   const load =
-    request.from !== undefined && caller === undefined
+    scope.refused === undefined && scope.ready !== undefined && request.from !== undefined && caller === undefined
       ? Promise.reject(new TypeError('LazyModuleLoader.load() was asked on behalf of a lazy module that the graph does not list. Fix: a request names the module of its caller by the function that the module lists in lazyModules.'))
       : new LazyModuleLoader({ kind: 'scope', scope, bound: caller }).load(request.source)
   const answer = await load.then(
@@ -478,14 +509,23 @@ class InternalCoreModule {}
  * its place. Any other asker makes the factory run, and the start fails by name.
  */
 export function lazyCoreModule(loader: LazyModuleLoader, supplied: readonly Token[]): DynamicModule {
-  const suppliedProviders = supplied.map((token) => ({
+  const uniqueSupplied: Token[] = []
+  const seen = new Set<Token>()
+  for (const token of supplied) {
+    if (!isToken(token)) throw new TypeError(`StartOptions.supplied takes tokens (class, TypeId, string, or symbol), got ${String(token)}`)
+    if (!seen.has(token)) {
+      seen.add(token)
+      uniqueSupplied.push(token)
+    }
+  }
+  const suppliedProviders = uniqueSupplied.map((token) => ({
     provide: token,
     scope: Scope.TRANSIENT,
     useFactory: (): never => {
       throw new TypeError(`${tokenName(token)} is supplied by the caller of Container.resolve, so only a transient provider can ask for it, and only through resolve.`)
     },
   }))
-  return { module: InternalCoreModule, global: true, providers: [{ provide: LazyModuleLoader, useValue: loader }, ...suppliedProviders], exports: [LazyModuleLoader, ...supplied] }
+  return { module: InternalCoreModule, global: true, providers: [{ provide: LazyModuleLoader, useValue: loader }, ...suppliedProviders], exports: [LazyModuleLoader, ...uniqueSupplied] }
 }
 
 type Settled = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly cause: unknown }
@@ -551,7 +591,9 @@ export async function inspectLazyModules(root: ModuleGraph, problems: GraphProbl
     await Promise.all(jobs.map((job) => called.get(job.source)))
     for (const job of jobs) {
       if (entries.has(job.source)) continue
-      const made = (await called.get(job.source))!
+      const call = called.get(job.source)
+      if (call === undefined) continue
+      const made = await call
       if (!made.ok) {
         report('invalid', threwText(job.node, made.cause), job.where)
       } else if (!isModule(made.value)) {
@@ -590,6 +632,7 @@ export async function inspectLazyModules(root: ModuleGraph, problems: GraphProbl
  */
 export function lazyEntriesOnDemand(root: ModuleGraph): LazyEntries {
   const entries = new Map<LazyModuleSource, LazyEntry>()
+  const owners = new Map<object, LazyEntry>()
   const entering = new Map<LazyModuleSource, Promise<LazyEntry | undefined>>()
   // The graphs that exist, each with the entry that made it (null for the root graph).
   const graphs = (): (readonly [readonly ModuleNode[], LazyEntry | null])[] => [[root.modules, null], ...[...entries.values()].map((entry) => [entry.graph.modules, entry] as const)]
@@ -623,11 +666,33 @@ export function lazyEntriesOnDemand(root: ModuleGraph): LazyEntries {
       found = listerOf(source)
     }
     const [declarer, parent] = found
+    if (moduleMetadataOf(source) !== undefined) {
+      const index = declarer.lazy.indexOf(source)
+      throw new ModuleGraphError([
+        {
+          kind: 'invalid',
+          message: `${declarer.name} lists the module class ${tokenName(source)} in lazyModules. Fix: list a function that gives it, () => import(...) mapped to the class, and import nothing statically.`,
+          path: [...modulePath(declarer), `lazyModules[${index >= 0 ? index : 0}]`],
+        },
+      ])
+    }
     const made = await settle(source)
     if (!made.ok) throw made.cause
     if (!isModule(made.value)) throw new TypeError(noModuleText(declarer))
     const created = newEntry(made.value, declarer, parent === null ? root.modules : [...parent.known, ...parent.graph.modules], parent, source)
-    if (created.problems.length > 0) throw new ModuleGraphError(created.problems)
+    const problems = [...created.problems]
+    for (const module of created.entry.graph.modules) {
+      const other = owners.get(module.ref)
+      if (other !== undefined && other !== created.entry) {
+        problems.push({
+          kind: 'refused',
+          message: `${module.name} is new in the lazy graphs of ${other.graph.root.name} and of ${created.entry.graph.root.name}: NestJS keeps one instance of it for both, and here each would get its own. Fix: import it in a module of the root graph.`,
+          path: modulePath(module),
+        })
+      }
+    }
+    if (problems.length > 0) throw new ModuleGraphError(problems)
+    for (const module of created.entry.graph.modules) owners.set(module.ref, created.entry)
     entries.set(source, created.entry)
     releaseWhenEntered()
     return created.entry

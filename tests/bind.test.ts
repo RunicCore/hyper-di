@@ -30,7 +30,7 @@ test('two providers of one type stop the start with an error that names bind, an
     () => start(Ambiguous),
     (error) => {
       assert.ok(error instanceof ModuleGraphError)
-      assert.match(error.problems[0].message, /Fix: .*bind<Clock>\(<SystemClock or FixedClock>\)/)
+      assert.match(error.problems[0]?.message ?? '', /Fix: .*bind<Clock>\(<SystemClock or FixedClock>\)/)
       return true
     },
   )
@@ -64,7 +64,7 @@ test('a module exports a bind record, and a record whose token no provider of th
     () => start(EmptyModule),
     (error) => {
       assert.ok(error instanceof ModuleGraphError)
-      assert.equal(error.problems[0].message, 'EmptyModule exports Clock, but no provider with that token is in EmptyModule or in a module that it imports.')
+      assert.equal(error.problems[0]?.message, 'EmptyModule exports Clock, but no provider with that token is in EmptyModule or in a module that it imports.')
       return true
     },
   )

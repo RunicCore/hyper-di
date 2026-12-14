@@ -170,6 +170,7 @@ test('@Inject(TOKEN) replaces the token that the build wrote for a parameter', (
   const graph = checkModuleGraph(AppModule)
 
   const service = graph.root.providers[0]
+  assert.ok(service !== undefined)
   assert.equal(service.resolved[0]?.explicit, 'DB_URL')
   assert.deepEqual(ran, [])
 })
@@ -192,7 +193,7 @@ test('with no description, a parameter without @Inject has no token and the star
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['invalid: AppModule > Service > parameter 1'])
-  assert.match(problems[0].message, /Service has no token for constructor parameter 1/)
+  assert.match(problems[0]?.message ?? '', /Service has no token for constructor parameter 1/)
 })
 
 test('an optional parameter with no provider is no error', () => {
@@ -211,7 +212,7 @@ test('an optional parameter with no provider is no error', () => {
 
   const graph = checkModuleGraph(AppModule)
 
-  assert.equal(graph.root.providers[0].resolved[0], null)
+  assert.equal(graph.root.providers[0]?.resolved[0], null)
 })
 
 test('a provider that its module does not export is missing for another module; an export makes it visible, also through a re-export', () => {
@@ -259,7 +260,8 @@ test('the exports of a global module are visible to every module, and a dynamic 
 
   const graph = checkModuleGraph(AppModule)
 
-  const consumer = graph.modules[2].providers[0]
+  const consumer = graph.modules[2]?.providers[0]
+  assert.ok(consumer !== undefined)
   assert.equal(consumer.resolved[0]?.cls, Config)
 })
 
@@ -308,8 +310,8 @@ test('Scope.REQUEST and forwardRef are start errors whose text names the fix, re
     'refused: AppModule > Needs > parameter 0',
     'missing: AppModule > NeedsMissing > parameter 0 (Missing)',
   ])
-  assert.match(problems[1].message, /forwardRef is not supported .*move the part that both sides share into a third provider/)
-  assert.match(problems[0].message, /Scope\.REQUEST.*RequestLocal<T>/)
+  assert.match(problems[1]?.message ?? '', /forwardRef is not supported .*move the part that both sides share into a third provider/)
+  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*RequestLocal<T>/)
 })
 
 test('Scope.TRANSIENT is recorded and passes the start check', () => {
@@ -319,7 +321,7 @@ test('Scope.TRANSIENT is recorded and passes the start check', () => {
   class AppModule {}
   Module({ providers: [Tool] })(AppModule)
 
-  assert.equal(checkModuleGraph(AppModule).root.providers[0].scope, Scope.TRANSIENT)
+  assert.equal(checkModuleGraph(AppModule).root.providers[0]?.scope, Scope.TRANSIENT)
 })
 
 // At module level: the compiled class has one prototype, which a field decorator receives (a class made in a callback has one per call and is refused by name there).
@@ -352,7 +354,7 @@ test('a subclass with no description of its own, under a base class that takes p
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['invalid: AppModule > Sub'])
-  assert.match(problems[0].message, /Sub has no description .* its base class Base takes parameters.*describeClass\(Sub, \{ params \}\)/)
+  assert.match(problems[0]?.message ?? '', /Sub has no description .* its base class Base takes parameters.*describeClass\(Sub, \{ params \}\)/)
 })
 
 test('a subclass takes the scope of its base class, so a subclass of a REQUEST class is refused', () => {
@@ -366,7 +368,7 @@ test('a subclass takes the scope of its base class, so a subclass of a REQUEST c
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['refused: AppModule > PerRequestSub'])
-  assert.match(problems[0].message, /Scope\.REQUEST.*RequestLocal<T>/)
+  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*RequestLocal<T>/)
 })
 
 test('an ambiguous ask names each candidate with where it comes from, and the fix: list one, or bind one', () => {
@@ -393,7 +395,7 @@ test('an ambiguous ask names each candidate with where it comes from, and the fi
   const problems = startProblems(AppModule)
 
   assert.equal(
-    problems[0].message,
+    problems[0]?.message,
     '2 providers offer IClock: SystemClock (from SystemTimeModule, imported by AppModule); FixedClock (from FixedTimeModule, imported by AppModule). ' +
       'Fix: list only one of them in the providers, or add one explicit binding bind<IClock>(<SystemClock or FixedClock>).',
   )
@@ -458,7 +460,7 @@ test('a module class that takes constructor parameters is refused with its fix',
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['refused: AppModule > FeatureModule'])
-  assert.match(problems[0].message, /FeatureModule takes constructor parameters.*Fix: move what it needs into a provider/)
+  assert.match(problems[0]?.message ?? '', /FeatureModule takes constructor parameters.*Fix: move what it needs into a provider/)
 })
 
 test('a useClass provider starts when its class offers the token: by describeClass, by a base class, by its base-class chain, or as the generic class itself', () => {
@@ -506,9 +508,9 @@ test('a useClass provider whose class does not offer the token is refused by nam
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['invalid: AppModule > IClock', 'invalid: AppModule > IClock', 'invalid: AppModule > Base'])
-  assert.match(problems[0].message, /IClock is bound to the class Plain, which does not offer it\. Fix: add IClock to the extends or implements clause of Plain/)
-  assert.doesNotMatch(problems[0].message, /typeIdOf|bind\(/)
-  assert.match(problems[2].message, /Base is bound to the class Unrelated, which does not offer it/)
+  assert.match(problems[0]?.message ?? '', /IClock is bound to the class Plain, which does not offer it\. Fix: add IClock to the extends or implements clause of Plain/)
+  assert.doesNotMatch(problems[0]?.message ?? '', /typeIdOf|bind\(/)
+  assert.match(problems[2]?.message ?? '', /Base is bound to the class Unrelated, which does not offer it/)
 })
 
 test('a subclass of a generic class bound to the generic token is refused by name: it can have another argument', () => {
@@ -524,7 +526,7 @@ test('a subclass of a generic class bound to the generic token is refused by nam
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['invalid: AppModule > Cache<string>'])
-  assert.match(problems[0].message, /Cache<string> is bound to the class NumberCache, which does not offer it/)
+  assert.match(problems[0]?.message ?? '', /Cache<string> is bound to the class NumberCache, which does not offer it/)
 })
 
 test('a class listed as a provider and as a controller is refused, in one module or in two', () => {

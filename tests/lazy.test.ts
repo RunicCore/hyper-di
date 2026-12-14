@@ -16,6 +16,12 @@ interface PartOptions {
   readonly failWhile?: () => boolean
 }
 
+function pick<T>(box: Record<string, T>, name: string): T {
+  const cls = box[name]
+  if (cls === undefined) throw new Error(`missing class ${name}`)
+  return cls
+}
+
 /** A class that logs its name when constructed and `init NAME` / `boot NAME` from its hooks, and keeps the arguments it was given. */
 function part(log: string[], name: string, options: PartOptions = {}) {
   // A hook method exists only on the class that the options ask for, so the class is picked here: the compiled class has no prototype to add a method to afterwards.
@@ -30,11 +36,11 @@ function part(log: string[], name: string, options: PartOptions = {}) {
   const cls =
     options.init === true
       ? options.boot === true
-        ? { [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } onApplicationBootstrap() { log.push(`boot ${name}`) } } }[name]
-        : { [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } } }[name]
+        ? pick({ [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } onApplicationBootstrap() { log.push(`boot ${name}`) } } }, name)
+        : pick({ [name]: class extends Part { onModuleInit() { log.push(`init ${name}`) } } }, name)
       : options.boot === true
-        ? { [name]: class extends Part { onApplicationBootstrap() { log.push(`boot ${name}`) } } }[name]
-        : { [name]: class extends Part {} }[name]
+        ? pick({ [name]: class extends Part { onApplicationBootstrap() { log.push(`boot ${name}`) } } }, name)
+        : pick({ [name]: class extends Part {} }, name)
   const provides: Token[] = []
   if (options.init === true) provides.push(OnModuleInit)
   if (options.boot === true) provides.push(OnApplicationBootstrap)
@@ -69,30 +75,18 @@ function rootWithSharedAndLazy(log: string[]) {
   return { Shared, LazyService, loadLazy, Root }
 }
 
-test('a lazy provider that asks for a root singleton gets the root object itself', async () => {
-  // protects: T-2009 the child scope must reuse the root's instance (a copy would give the lazy module its own Shared)
+test('a lazy provider that asks for a root singleton gets the root object itself and constructs it once', async () => {
   const log: string[] = []
   const { Shared, LazyService, loadLazy, Root } = rootWithSharedAndLazy(log)
   const container = await start(Root)
+  assert.equal(log.filter((line) => line === 'Shared').length, 1)
   const fromRoot = container.get<InstanceType<typeof Shared>>(Shared)
 
   const lazy = await container.get<LazyModuleLoader>(LazyModuleLoader).load(loadLazy)
 
   assert.equal(lazy.get<InstanceType<typeof LazyService>>(LazyService).args[0], fromRoot)
-})
-
-test('the constructor of a root singleton that a lazy module asks for ran once', async () => {
-  // protects: T-2009 a second Shared built for the lazy module would run its constructor twice
-  const log: string[] = []
-  const { Shared, loadLazy, Root } = rootWithSharedAndLazy(log)
-  const container = await start(Root)
-  assert.equal(log.filter((line) => line === 'Shared').length, 1)
-
-  await container.get<LazyModuleLoader>(LazyModuleLoader).load(loadLazy)
-
   assert.equal(log.filter((line) => line === 'Shared').length, 1)
   assert.equal(log.filter((line) => line === 'LazyService').length, 1)
-  assert.ok(container.get(Shared))
 })
 
 test('a lazy module with a missing provider stops the start before any constructor runs, with the root problems beside it', async () => {
@@ -348,9 +342,9 @@ test('a module that is new in two lazy graphs is refused at the start, because N
 
   assert.equal(log.length, 0)
   assert.equal(problems.length, 1)
-  assert.equal(problems[0].kind, 'refused')
-  assert.deepEqual(problems[0].path, ['Root', 'B (lazy)', 'CommonModule'])
-  assert.match(problems[0].message, /new in the lazy graphs of A \(lazy\) and of B \(lazy\).*Fix: import it in a module of the root graph/)
+  assert.equal(problems[0]?.kind, 'refused')
+  assert.deepEqual(problems[0]?.path, ['Root', 'B (lazy)', 'CommonModule'])
+  assert.match(problems[0]?.message ?? '', /new in the lazy graphs of A \(lazy\) and of B \(lazy\).*Fix: import it in a module of the root graph/)
 })
 
 test('a global module that is new in a lazy graph, and a module class listed in lazyModules, are refused at the start', async () => {
@@ -467,7 +461,7 @@ test('a problem of a module of the root graph is reported once, however many laz
 
 /** A provider whose `onModuleInit` runs `run` with the `LazyModuleLoader` that it was given. */
 function hooked(name: string, run: (loader: LazyModuleLoader) => unknown) {
-  const cls = {
+  const cls = pick({
     [name]: class {
       readonly loader: LazyModuleLoader
       constructor(loader: LazyModuleLoader) {
@@ -477,7 +471,7 @@ function hooked(name: string, run: (loader: LazyModuleLoader) => unknown) {
         return run(this.loader)
       }
     },
-  }[name]
+  }, name)
   describeClass(cls, { params: [LazyModuleLoader], provides: [OnModuleInit] })
   return cls
 }
@@ -590,13 +584,13 @@ test('two lazy modules whose hooks wait for each other are refused by name and d
 
 /** A provider whose constructor runs `run` with the `LazyModuleLoader` that it was given. A constructor cannot await, so `run` starts the load and does not wait for it. */
 function loadsInConstructor(name: string, run: (loader: LazyModuleLoader) => void) {
-  const cls = {
+  const cls = pick({
     [name]: class {
       constructor(loader: LazyModuleLoader) {
         run(loader)
       }
     },
-  }[name]
+  }, name)
   describeClass(cls, { params: [LazyModuleLoader], provides: [] })
   return cls
 }
@@ -1015,7 +1009,10 @@ async function nestedRefusal(lazyChecked: boolean, together: boolean): Promise<s
   const Inner = part(log, 'Inner')
   const InnerModule = moduleOf(log, 'InnerModule', { providers: [Inner] })
   const loadInner = async () => InnerModule
-  const OuterModule = moduleOf(log, 'OuterModule', { lazyModules: [loadInner] })
+  const OuterModule = moduleOf(log, 'OuterModule', {
+    providers: together ? [{ provide: 'OUTER_WORK', useFactory: () => new Promise<string>((resolve) => setImmediate(() => resolve('ready'))) }] : [],
+    lazyModules: [loadInner],
+  })
   const loadOuter = async () => OuterModule
   const Root = moduleOf(log, 'Root', { lazyModules: [loadOuter] })
   const loader = (await start(Root, { lazyChecked })).get<LazyModuleLoader>(LazyModuleLoader)

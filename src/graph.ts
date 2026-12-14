@@ -92,11 +92,19 @@ export interface InspectOptions {
    * Set for a lazy module: the modules that exist already (the root graph, and the lazy modules that declare this one). An import of one of them is that
    * module itself, so its providers are the existing ones. A module that is new here must not be global (see the problem text).
    */
-  readonly known?: readonly ModuleNode[]
+  readonly known?: readonly ModuleNode[] | undefined
   /** The module that lists the lazy module in its `lazyModules`: the lazy module hangs under it, so a problem path runs from the root through it. */
-  readonly declarer?: ModuleNode
+  readonly declarer?: ModuleNode | undefined
   /** Modules that every module sees, as NestJS's internal core module: entered as imports of the root. */
-  readonly implicit?: readonly DynamicModule[]
+  readonly implicit?: readonly DynamicModule[] | undefined
+}
+
+interface MutableProviderNode extends ProviderNode {
+  scope: ScopeValue
+}
+
+function isValidScope(value: unknown): value is ScopeValue {
+  return value === Scope.DEFAULT || value === Scope.TRANSIENT || value === Scope.REQUEST
 }
 
 export function isDynamicModule(value: unknown): value is DynamicModule {
@@ -136,30 +144,34 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
   }
   /** A hook method on a class that does not offer the hook interface: the hook would never be called through it. */
   const checkHooks = (cls: Function, label: string, path: readonly string[]): void => {
-    const reportMissing = (hook: (typeof HOOKS)[number]): void => {
-      report(
-        'refused',
-        `${label} has an ${hook.name} method but does not implement ${hook.token.name}: a hook is called only through its interface. Fix: add ${hook.token.name} to its implements clause (the build writes it into describeClass), or rename the method.`,
-        [...path, hook.name],
-      )
-    }
-    const described = hooksOf(cls)
-    if (described !== undefined) {
-      for (const hook of HOOKS) {
-        if (described.includes(hook.name) && !offersOf(cls).includes(hook.token)) reportMissing(hook)
-      }
-      return
-    }
-    const proto: unknown = cls.prototype
-    if (typeof proto !== 'object' || proto === null) return
+    const offers = offersOf(cls)
+    const { hooks: described, complete } = hooksOf(cls)
+    const proto: unknown = complete ? undefined : cls.prototype
+    const hasProto = typeof proto === 'object' && proto !== null
     for (const hook of HOOKS) {
-      if (typeof Reflect.get(proto, hook.name) === 'function' && !offersOf(cls).includes(hook.token)) reportMissing(hook)
+      const hasHook = described.has(hook.name) || (hasProto && typeof Reflect.get(proto, hook.name) === 'function')
+      if (hasHook && !offers.includes(hook.token)) {
+        report(
+          'refused',
+          `${label} has an ${hook.name} method but does not implement ${hook.token.name}: a hook is called only through its interface. Fix: add ${hook.token.name} to its implements clause (the build writes it into describeClass), or rename the method.`,
+          [...path, hook.name],
+        )
+      }
     }
   }
-  const byRef = new Map<object, ModuleNode>(known.map((node) => [node.ref, node]))
+  const byRef = new Map<Function | DynamicModule, ModuleNode>(known.map((node) => [node.ref, node]))
   const modules: ModuleNode[] = []
-  const allProviders: ProviderNode[] = []
+  const allProviders: MutableProviderNode[] = []
   const metadataOf = new Map<ModuleNode, ModuleMetadata>()
+  const seenProviderClasses = new Set<Function>()
+  const seenControllerClasses = new Set<Function>()
+  const moduleProviderEntries = new Map<ModuleNode, Set<unknown>>()
+  const moduleControllerEntries = new Map<ModuleNode, Set<unknown>>()
+  const existingWithOmittedScope = new Map<ProviderNode, MutableProviderNode>()
+  for (const node of known) {
+    for (const p of node.providers) if (typeof p.entry === 'function') seenProviderClasses.add(p.entry)
+    for (const c of node.controllers) if (typeof c.entry === 'function') seenControllerClasses.add(c.entry)
+  }
 
   function enter(ref: Function | DynamicModule, parent: ModuleNode | null, lazyRoot: boolean): ModuleNode {
     const cls = typeof ref === 'function' ? ref : ref.module
@@ -212,12 +224,23 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
   function addProvider(module: ModuleNode, entry: unknown, controller: boolean): void {
     const at = modulePath(module)
     const list = controller ? module.controllers : module.providers
+    const seenMap = controller ? moduleControllerEntries : moduleProviderEntries
+    let seen = seenMap.get(module)
+    if (seen === undefined) {
+      seen = new Set<unknown>()
+      seenMap.set(module, seen)
+    }
     // The same class or record listed twice in one module is one provider (as NestJS keeps it).
-    if (list.some((listed) => listed.entry === entry)) return
+    if (seen.has(entry)) return
+    seen.add(entry)
     // A class is one provider or one controller: both would make two instances, and `get` would give the provider's.
-    if (typeof entry === 'function' && modules.some((known) => (controller ? known.providers : known.controllers).some((listed) => listed.entry === entry))) {
+    if (typeof entry === 'function' && (controller ? seenProviderClasses.has(entry) : seenControllerClasses.has(entry))) {
       report('refused', `${tokenName(entry)} is listed as a provider and as a controller (in ${module.name}). Fix: list it in controllers only, so that one instance serves both.`, [...at, tokenName(entry)])
       return
+    }
+    if (typeof entry === 'function') {
+      if (controller) seenControllerClasses.add(entry)
+      else seenProviderClasses.add(entry)
     }
     const make = (
       label: string,
@@ -226,14 +249,17 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       explicit: Token | undefined,
       scope: ScopeValue,
       dependencies: readonly Dependency[],
-    ): void => {
+    ): MutableProviderNode => {
       const offers = explicit === undefined && cls !== undefined ? offersOf(cls) : []
-      const node: ProviderNode = { module, label, entry, kind, cls, explicit, offers, scope, dependencies, resolved: dependencies.map((): ProviderNode | null => null) }
+      const node: MutableProviderNode = { module, label, entry, kind, cls, explicit, offers, scope, dependencies, resolved: dependencies.map((): ProviderNode | null => null) }
       if (scope === Scope.REQUEST) {
         report('refused', `${label} has Scope.REQUEST, which is not supported. ${REQUEST_FIX}`, [...at, label])
+      } else if (kind === 'controller' && scope === Scope.TRANSIENT) {
+        report('refused', `${label} is a controller with Scope.TRANSIENT, which is not supported. Fix: give the controller the default scope.`, [...at, label])
       }
       list.push(node)
       allProviders.push(node)
+      return node
     }
     /** A class bound to a class or an interface token must offer it: a string or a symbol names no type, so it is no claim. */
     const checkOffers = (token: Token, cls: Function, label: string, path: readonly string[]): void => {
@@ -270,28 +296,46 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       const label = tokenName(entry)
       make(label, controller ? 'controller' : 'class', entry, undefined, scopeOf(entry), classDependencies(entry, label))
     } else if (isProviderRecord(entry) && !controller) {
-      const custom = entry as { readonly provide: Token; readonly scope?: ScopeValue; readonly useClass?: unknown; readonly useExisting?: unknown; readonly useFactory?: unknown; readonly inject?: readonly unknown[] }
-      const label = tokenName(custom.provide)
-      if (typeof custom.useClass === 'function') {
-        checkOffers(custom.provide, custom.useClass, label, [...at, label])
-        make(label, 'class', custom.useClass, custom.provide, custom.scope ?? scopeOf(custom.useClass), classDependencies(custom.useClass, label))
+      const label = tokenName(entry.provide)
+      const rawScope: unknown = 'scope' in entry ? entry.scope : undefined
+      let explicitScope: ScopeValue | undefined
+      if (rawScope !== undefined) {
+        if (isValidScope(rawScope)) {
+          explicitScope = rawScope
+        } else {
+          report('invalid', `${label} has an invalid scope ${String(rawScope)}. Fix: use Scope.DEFAULT or Scope.TRANSIENT.`, [...at, label])
+        }
+      }
+      const useClass: unknown = 'useClass' in entry ? entry.useClass : undefined
+      const useFactory: unknown = 'useFactory' in entry ? entry.useFactory : undefined
+      const useExisting: unknown = 'useExisting' in entry ? entry.useExisting : undefined
+      if (typeof useClass === 'function') {
+        checkOffers(entry.provide, useClass, label, [...at, label])
+        make(label, 'class', useClass, entry.provide, explicitScope ?? scopeOf(useClass), classDependencies(useClass, label))
       } else if ('useValue' in entry) {
-        make(label, 'value', undefined, custom.provide, custom.scope ?? Scope.DEFAULT, [])
-      } else if (typeof custom.useFactory === 'function') {
+        make(label, 'value', undefined, entry.provide, explicitScope ?? Scope.DEFAULT, [])
+      } else if (typeof useFactory === 'function') {
         const dependencies: Dependency[] = []
-        for (const [index, item] of (custom.inject ?? []).entries()) {
-          const where = `inject[${index}]`
-          if (typeof item === 'object' && item !== null && 'token' in item && 'optional' in item && item.optional === true && (isToken(item.token) || isForwardRef(item.token))) {
-            dependencies.push({ token: item.token as Token | ForwardRef, optional: true, where })
-          } else if (isToken(item) || isForwardRef(item)) {
-            dependencies.push({ token: item, optional: false, where })
-          } else {
-            report('invalid', `${label} lists an inject entry that is no token (a class, a TypeId, a string or a symbol).`, [...at, label, where])
+        const rawInject: unknown = 'inject' in entry ? entry.inject : undefined
+        if (rawInject !== undefined && !Array.isArray(rawInject)) {
+          report('invalid', `${label} has a non-array inject field. Fix: pass an array of tokens to inject.`, [...at, label, 'inject'])
+        } else if (rawInject !== undefined) {
+          for (let index = 0; index < rawInject.length; index++) {
+            const item: unknown = rawInject[index]
+            const where = `inject[${index}]`
+            if (typeof item === 'object' && item !== null && 'token' in item && 'optional' in item && typeof item.optional === 'boolean' && (isToken(item.token) || isForwardRef(item.token))) {
+              dependencies.push({ token: item.token, optional: item.optional, where })
+            } else if (isToken(item) || isForwardRef(item)) {
+              dependencies.push({ token: item, optional: false, where })
+            } else {
+              report('invalid', `${label} lists an inject entry that is no token (a class, a TypeId, a string or a symbol).`, [...at, label, where])
+            }
           }
         }
-        make(label, 'factory', undefined, custom.provide, custom.scope ?? Scope.DEFAULT, dependencies)
-      } else if (isToken(custom.useExisting) || isForwardRef(custom.useExisting)) {
-        make(label, 'existing', undefined, custom.provide, custom.scope ?? Scope.DEFAULT, [{ token: custom.useExisting, optional: false, where: 'useExisting' }])
+        make(label, 'factory', undefined, entry.provide, explicitScope ?? Scope.DEFAULT, dependencies)
+      } else if (isToken(useExisting) || isForwardRef(useExisting)) {
+        const node = make(label, 'existing', undefined, entry.provide, explicitScope ?? Scope.DEFAULT, [{ token: useExisting, optional: false, where: 'useExisting' }])
+        if (explicitScope === undefined) existingWithOmittedScope.set(node, node)
       } else {
         report('invalid', `The provider of ${label} in ${module.name} has none of useClass, useValue, useFactory or useExisting.`, [...at, label])
       }
@@ -320,28 +364,69 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
   const exported = new Map<ModuleNode, ProviderNode[]>()
   const exporting = new Set<ModuleNode>()
   function exportsOf(node: ModuleNode): ProviderNode[] {
-    const known = exported.get(node)
-    if (known !== undefined) return known
+    const knownExport = exported.get(node)
+    if (knownExport !== undefined) return knownExport
     if (exporting.has(node)) return []
     exporting.add(node)
     // A known module was checked with its own graph: its problems are not reported again for each lazy graph that reads its exports.
     const say = knownModules.has(node) ? (): void => {} : report
     const out = new Set<ProviderNode>()
+    let ownByToken: Map<Token, ProviderNode[]> | undefined
+    let importedByToken: Map<Token, ProviderNode[]> | undefined
+    const addToIndex = (map: Map<Token, ProviderNode[]>, provider: ProviderNode): void => {
+      const key = provider.explicit ?? provider.cls
+      if (key === undefined) return
+      const bucket = map.get(key)
+      if (bucket === undefined) map.set(key, [provider])
+      else bucket.push(provider)
+    }
+    const getOwnByToken = (): Map<Token, ProviderNode[]> => {
+      if (ownByToken === undefined) {
+        ownByToken = new Map()
+        for (const provider of node.providers) addToIndex(ownByToken, provider)
+      }
+      return ownByToken
+    }
+    const getImportedByToken = (): Map<Token, ProviderNode[]> => {
+      if (importedByToken === undefined) {
+        importedByToken = new Map()
+        for (const imported of node.imports) {
+          for (const provider of exportsOf(imported)) addToIndex(importedByToken, provider)
+        }
+      }
+      return importedByToken
+    }
     for (const entry of node.exportEntries) {
       if (isForwardRef(entry)) {
         say('refused', `forwardRef is not supported (in the exports of ${node.name}). ${FORWARD_REF_FIX}`, modulePath(node))
-      } else if (isDynamicModule(entry) || (typeof entry === 'function' && moduleMetadataOf(entry) !== undefined)) {
-        const module = byRef.get(entry as object)
-        if (module === undefined || !node.imports.includes(module)) {
-          say('invalid', `${node.name} exports the module ${tokenName(isDynamicModule(entry) ? entry.module : (entry as Function))}, which it does not import.`, modulePath(node))
+      } else if (isDynamicModule(entry)) {
+        const mod = byRef.get(entry)
+        if (mod === undefined || !node.imports.includes(mod)) {
+          say('invalid', `${node.name} exports the module ${tokenName(entry.module)}, which it does not import.`, modulePath(node))
         } else {
-          for (const provider of exportsOf(module)) out.add(provider)
+          for (const provider of exportsOf(mod)) out.add(provider)
+        }
+      } else if (typeof entry === 'function') {
+        const matchingImports = node.imports.filter((imp) => imp.ref === entry || (isDynamicModule(imp.ref) && imp.ref.module === entry))
+        if (matchingImports.length > 0) {
+          for (const mod of matchingImports) {
+            for (const provider of exportsOf(mod)) out.add(provider)
+          }
+        } else if (moduleMetadataOf(entry) !== undefined) {
+          say('invalid', `${node.name} exports the module ${tokenName(entry)}, which it does not import.`, modulePath(node))
+        } else {
+          const own = getOwnByToken().get(entry)
+          const found = own !== undefined && own.length > 0 ? own : (getImportedByToken().get(entry) ?? [])
+          if (found.length === 0) {
+            say('invalid', `${node.name} exports ${tokenName(entry)}, but no provider with that token is in ${node.name} or in a module that it imports.`, modulePath(node))
+          }
+          for (const provider of found) out.add(provider)
         }
       } else if (isToken(entry) || isProviderRecord(entry)) {
         // A provider record exports the token that it provides, as NestJS does for a custom provider: `exports: [bind<Clock>(FixedClock)]`.
         const token = isProviderRecord(entry) ? entry.provide : entry
-        const own = node.providers.filter((provider) => (provider.explicit ?? provider.cls) === token)
-        const found = own.length > 0 ? own : node.imports.flatMap(exportsOf).filter((provider) => (provider.explicit ?? provider.cls) === token)
+        const own = getOwnByToken().get(token)
+        const found = own !== undefined && own.length > 0 ? own : (getImportedByToken().get(token) ?? [])
         if (found.length === 0) {
           say('invalid', `${node.name} exports ${tokenName(token)}, but no provider with that token is in ${node.name} or in a module that it imports.`, modulePath(node))
         }
@@ -449,14 +534,15 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
   }
 
   // 4. Cycles of the resolved asks. Each is reported once, from its provider that comes first in the walk.
-  const order = new Map(allProviders.map((provider, position) => [provider, position]))
+  const order = new Map<ProviderNode, number>(allProviders.map((provider, position) => [provider, position]))
   // The providers of the known modules ask for nothing that is new, so no loop runs through them.
   const done = new Set<ProviderNode>(known.flatMap((node) => [...node.providers, ...node.controllers]))
   const stack: ProviderNode[] = []
+  const stackIndex = new Map<ProviderNode, number>()
   const reported = new Set<string>()
   function visit(provider: ProviderNode): void {
-    const onStack = stack.indexOf(provider)
-    if (onStack >= 0) {
+    const onStack = stackIndex.get(provider)
+    if (onStack !== undefined) {
       const loop = stack.slice(onStack)
       const first = loop.reduce((best, item, at) => {
         const bestItem = loop[best]
@@ -473,27 +559,55 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       return
     }
     if (done.has(provider)) return
+    stackIndex.set(provider, stack.length)
     stack.push(provider)
     for (const next of provider.resolved) if (next !== null) visit(next)
     stack.pop()
+    stackIndex.delete(provider)
     done.add(provider)
   }
   for (const provider of allProviders) visit(provider)
 
+  // 4b. Propagate target scope across acyclic `useExisting` aliases whose own scope was omitted.
+  const propagating = new Set<ProviderNode>()
+  const propagated = new Set<ProviderNode>()
+  function propagateExistingScope(node: MutableProviderNode): ScopeValue {
+    if (propagated.has(node) || propagating.has(node)) return node.scope
+    propagating.add(node)
+    const target = node.resolved[0]
+    if (target !== undefined && target !== null) {
+      const targetMutable = existingWithOmittedScope.get(target)
+      const targetScope = targetMutable !== undefined ? propagateExistingScope(targetMutable) : target.scope
+      if (targetScope !== node.scope) {
+        node.scope = targetScope
+        if (targetScope === Scope.REQUEST) {
+          report('refused', `${node.label} has Scope.REQUEST, which is not supported. ${REQUEST_FIX}`, [...modulePath(node.module), node.label])
+        }
+      }
+    }
+    propagating.delete(node)
+    propagated.add(node)
+    return node.scope
+  }
+  for (const node of existingWithOmittedScope.values()) propagateExistingScope(node)
+
   // 5. A module that imports itself in a loop.
   const moduleDone = new Set<ModuleNode>(knownModules)
   const moduleStack: ModuleNode[] = []
+  const moduleStackIndex = new Map<ModuleNode, number>()
   function visitModule(node: ModuleNode): void {
-    const onStack = moduleStack.indexOf(node)
-    if (onStack >= 0) {
+    const onStack = moduleStackIndex.get(node)
+    if (onStack !== undefined) {
       const names = [...moduleStack.slice(onStack), node].map((item) => item.name)
       report('cycle', `Modules import each other in a loop: ${names.join(' > ')}. ${FORWARD_REF_FIX}`, [...modulePath(node), ...names.slice(1)])
       return
     }
     if (moduleDone.has(node)) return
+    moduleStackIndex.set(node, moduleStack.length)
     moduleStack.push(node)
     for (const next of node.imports) visitModule(next)
     moduleStack.pop()
+    moduleStackIndex.delete(node)
     moduleDone.add(node)
   }
   visitModule(rootNode)

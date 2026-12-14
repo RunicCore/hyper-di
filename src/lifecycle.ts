@@ -38,7 +38,7 @@ type HookPlan = readonly (readonly HookGroups[])[]
 export type ShutdownPlan = HookPlan
 
 /**
- * The plan with each call made again by `bind`, which gets the instance and the kind of the call: the plan of a container that was shared (`@hyperts/di/realms`) calls the
+ * The plan with each call made again by `bind`, which gets the instance and the kind of the call: a shared container bridge (`@hyperts/di/internal`) calls the
  * copies, and keeps no original. The new calls hold no instance themselves.
  */
 export function rebindPlan(plan: ShutdownPlan, bind: (instance: unknown, kind: HookKind) => HookCall['run']): ShutdownPlan {
@@ -177,11 +177,13 @@ export async function runStartHooks(
       signal?.throwIfAborted()
       for (const groups of modules) {
         for (const group of [groups.shared, groups.transient, groups.module]) {
+          if (group.length === 0) continue
           signal?.throwIfAborted()
           await Promise.all(group.map((call) => created.attempt(call.path, () => call.run(undefined))))
         }
       }
     }
+    signal?.throwIfAborted()
     return shutdown
   } catch (error) {
     await lazy?.stop()
@@ -194,7 +196,9 @@ export async function runStartHooks(
 function* groupsOf(plans: readonly ShutdownPlan[], from: number, to: number): Generator<readonly HookCall[]> {
   for (let kind = from; kind < to; kind++) {
     for (const plan of plans) {
-      for (const groups of plan[kind]!) {
+      const kindGroups = plan[kind]
+      if (kindGroups === undefined) continue
+      for (const groups of kindGroups) {
         yield groups.shared
         yield groups.transient
         yield groups.module

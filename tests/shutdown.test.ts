@@ -64,26 +64,31 @@ function part(log: string[], name: string, options: PartOptions = {}) {
       if (options.failConstructor !== undefined) throw options.failConstructor
     }
   }
+  const pick = <T>(box: Record<string, T>): T => {
+    const picked = box[name]
+    if (picked === undefined) throw new Error(`missing class ${name}`)
+    return picked
+  }
   const classOf = (): typeof Part => {
     switch (hooks.join()) {
       case '':
-        return { [name]: class extends Part {} }[name]
+        return pick({ [name]: class extends Part {} })
       case 'init':
-        return { [name]: class extends Part { onModuleInit(signal?: string) { return hook('init', signal) } } }[name]
+        return pick({ [name]: class extends Part { onModuleInit(signal?: string) { return hook('init', signal) } } })
       case 'destroy':
-        return { [name]: class extends Part { onModuleDestroy(signal?: string) { return hook('destroy', signal) } } }[name]
+        return pick({ [name]: class extends Part { onModuleDestroy(signal?: string) { return hook('destroy', signal) } } })
       case 'init,destroy':
-        return { [name]: class extends Part { onModuleInit(signal?: string) { return hook('init', signal) } onModuleDestroy(signal?: string) { return hook('destroy', signal) } } }[name]
+        return pick({ [name]: class extends Part { onModuleInit(signal?: string) { return hook('init', signal) } onModuleDestroy(signal?: string) { return hook('destroy', signal) } } })
       case 'destroy,after':
-        return { [name]: class extends Part { onModuleDestroy(signal?: string) { return hook('destroy', signal) } onApplicationShutdown(signal?: string) { return hook('after', signal) } } }[name]
+        return pick({ [name]: class extends Part { onModuleDestroy(signal?: string) { return hook('destroy', signal) } onApplicationShutdown(signal?: string) { return hook('after', signal) } } })
       case 'destroy,before,after':
-        return {
+        return pick({
           [name]: class extends Part {
             onModuleDestroy(signal?: string) { return hook('destroy', signal) }
             beforeApplicationShutdown(signal?: string) { return hook('before', signal) }
             onApplicationShutdown(signal?: string) { return hook('after', signal) }
           },
-        }[name]
+        })
       default:
         throw new Error(`no test class has the hooks ${hooks.join()}: add its class here`)
     }
@@ -498,7 +503,7 @@ test('a hook method with no implements clause is refused by name for each shutdo
     error.problems.map((problem) => `${problem.kind}: ${problem.path.join(' > ')}`),
     ['refused: AppModule > Leaky > onModuleDestroy', 'refused: AppModule > Slow > beforeApplicationShutdown', 'refused: AppModule > Gone > onApplicationShutdown'],
   )
-  assert.match(error.problems[0].message, /Leaky has an onModuleDestroy method but does not implement OnModuleDestroy.*Fix: add OnModuleDestroy to its implements clause/)
+  assert.match(error.problems[0]?.message ?? '', /Leaky has an onModuleDestroy method but does not implement OnModuleDestroy.*Fix: add OnModuleDestroy to its implements clause/)
   assert.deepEqual(log, [])
 })
 
@@ -726,9 +731,11 @@ test('a refused factory result in the cleanup of a failed start is kept as a fai
   assert.deepEqual(error.path, ['AppModule', 'C', 'constructor'])
   assert.deepEqual(hooksOf(log), ['destroy A'])
   assert.equal(error.shutdownFailures.length, 1)
-  assert.deepEqual(error.shutdownFailures[0].path, ['AppModule', 'Symbol(pool)', 'onModuleDestroy'])
-  assert.ok(error.shutdownFailures[0].cause instanceof StartError)
-  assert.match(String((error.shutdownFailures[0].cause as StartError).message), /The factory result of Symbol\(pool\) has an onModuleDestroy method, but its class does not implement OnModuleDestroy/)
+  const firstFailure = error.shutdownFailures[0]
+  assert.ok(firstFailure !== undefined)
+  assert.deepEqual(firstFailure.path, ['AppModule', 'Symbol(pool)', 'onModuleDestroy'])
+  assert.ok(firstFailure.cause instanceof StartError)
+  assert.match(firstFailure.cause.message, /The factory result of Symbol\(pool\) has an onModuleDestroy method, but its class does not implement OnModuleDestroy/)
 })
 
 test('a refused factory result that is the start error itself is not listed again in shutdownFailures', async () => {

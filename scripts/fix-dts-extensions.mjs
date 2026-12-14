@@ -5,6 +5,7 @@
 
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 function isWhitespace(code) {
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11
@@ -182,16 +183,18 @@ function walkDtsFiles(dir, out) {
   }
 }
 
-const distDir = resolve(process.cwd(), 'dist')
-const dtsFiles = []
-walkDtsFiles(distDir, dtsFiles)
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const distDir = resolve(process.cwd(), 'dist')
+  const dtsFiles = []
+  walkDtsFiles(distDir, dtsFiles)
 
-for (let i = 0; i < dtsFiles.length; i++) {
-  const file = dtsFiles[i]
-  if (file === undefined) continue
-  const before = readFileSync(file, 'utf8')
-  const after = rewriteDtsSpecifiers(before)
-  if (after !== before) {
-    writeFileSync(file, after, 'utf8')
+  for (let i = 0; i < dtsFiles.length; i++) {
+    const file = dtsFiles[i]
+    if (file === undefined) continue
+    const before = readFileSync(file, 'utf8')
+    const after = rewriteDtsSpecifiers(before)
+    if (after !== before) {
+      writeFileSync(file, after, 'utf8')
+    }
   }
 }

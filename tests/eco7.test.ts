@@ -1,6 +1,30 @@
-import test from 'node:test'
 import assert from 'node:assert/strict'
+import { test } from 'node:test'
 import { Global, Injectable, Module, OnModuleDestroy, OnModuleInit, Scope, describeClass, start } from '../src/index.ts'
+import type { AbortSignalLike } from '../src/index.ts'
+
+/** Minimal structural AbortSignalLike controller (zero DOM/Node globals so it compiles under tsconfig.native.json too). */
+function makeSignal(): { readonly signal: AbortSignalLike; abort(reason: Error): void } {
+  let aborted = false
+  let reason: unknown
+  return {
+    signal: {
+      get aborted(): boolean {
+        return aborted
+      },
+      get reason(): unknown {
+        return reason
+      },
+      throwIfAborted(): void {
+        if (aborted) throw reason
+      },
+    },
+    abort(err: Error): void {
+      aborted = true
+      reason = err
+    },
+  }
+}
 
 test('Stage 3 class decorators work alongside legacy decorators and reject non-class contexts', async () => {
   class Stage3Service {
@@ -13,9 +37,10 @@ test('Stage 3 class decorators work alongside legacy decorators and reject non-c
 
   assert.throws(() => Injectable()(Stage3Service, { kind: 'method', name: 'foo' }), TypeError)
   assert.throws(() => Module({})(Stage3Module, { kind: 'field', name: 'bar' }), TypeError)
+  assert.throws(() => Injectable()(Stage3Service, 'staticMethodName'), TypeError)
 
   const c = await start(Stage3Module)
-  assert.equal(c.get<Stage3Service>(Stage3Service).value, 42)
+  assert.equal(c.getClass(Stage3Service).value, 42)
   await c[Symbol.asyncDispose]()
 })
 
@@ -36,9 +61,9 @@ test('Container supports Symbol.asyncDispose and triggers shutdown hooks', async
   assert.equal(destroyed, true)
 })
 
-test('start() honors AbortSignal before creation and between init hooks', async () => {
-  const preAborted = new AbortController()
-  preAborted.abort(new Error('cancelled before start'))
+test('start() honors AbortSignalLike before creation and between init hooks', async () => {
+  const pre = makeSignal()
+  pre.abort(new Error('cancelled before start'))
 
   let constructed = false
   class NeverMade {
@@ -49,15 +74,15 @@ test('start() honors AbortSignal before creation and between init hooks', async 
   class PreAbortMod {}
   Module({ providers: [NeverMade] })(PreAbortMod)
 
-  await assert.rejects(() => start(PreAbortMod, { signal: preAborted.signal }), /cancelled before start/)
+  await assert.rejects(() => start(PreAbortMod, { signal: pre.signal }), /cancelled before start/)
   assert.equal(constructed, false)
 
   // Abort during onModuleInit cleans up already-created providers
-  const midAbort = new AbortController()
+  const mid = makeSignal()
   let cleanedUp = false
   class MidService implements OnModuleInit, OnModuleDestroy {
     onModuleInit(): void {
-      midAbort.abort(new Error('aborted during init'))
+      mid.abort(new Error('aborted during init'))
     }
     onModuleDestroy(): void {
       cleanedUp = true
@@ -67,7 +92,7 @@ test('start() honors AbortSignal before creation and between init hooks', async 
   class MidMod {}
   Module({ providers: [MidService] })(MidMod)
 
-  await assert.rejects(() => start(MidMod, { signal: midAbort.signal }), /aborted during init/)
+  await assert.rejects(() => start(MidMod, { signal: mid.signal }), /aborted during init/)
   assert.equal(cleanedUp, true)
 })
 
@@ -86,15 +111,17 @@ test('O(1) slot table resolves transient vs singleton and explicit vs offered pr
 
   class RootMod {}
   Module({
-    providers: [Impl, { provide: Base, useClass: ExplicitImpl }, Trans]
+    providers: [Impl, { provide: Base, useClass: ExplicitImpl }, Trans],
   })(RootMod)
 
   const c = await start(RootMod)
-  assert.equal((c.get<Base>(Base) as ExplicitImpl).tag, 'explicit')
-  assert.equal(c.get<Impl>(Impl).tag, 'impl')
+  const resolvedBase = c.getClass(Base)
+  assert.ok(resolvedBase instanceof ExplicitImpl)
+  assert.equal(resolvedBase.tag, 'explicit')
+  assert.equal(c.getClass(Impl).tag, 'impl')
   assert.throws(() => c.get(Trans), /transient/)
-  const a = await c.resolve<Trans>(Trans)
-  const b = await c.resolve<Trans>(Trans)
+  const a = await c.resolveClass(Trans)
+  const b = await c.resolveClass(Trans)
   assert.notEqual(a, b)
   await c.close()
 })

@@ -31,32 +31,69 @@ function walk(dir, acc) {
 function scanStringLiterals(src) {
   const out = []
   let i = 0
-  while (i < src.length) {
+  const len = src.length
+  function skipTemplate() {
+    i += 1
+    while (i < len) {
+      const ch = src.charCodeAt(i)
+      if (ch === 92) { i += 2; continue }
+      if (ch === 96) { i += 1; return }
+      if (ch === 36 && src.charCodeAt(i + 1) === 123) {
+        // ${ ... } expression inside template literal
+        i += 2
+        let depth = 1
+        while (i < len && depth > 0) {
+          const ec = src.charCodeAt(i)
+          if (ec === 123) { depth += 1; i += 1; continue }
+          if (ec === 125) { depth -= 1; i += 1; continue }
+          if (ec === 39 || ec === 34) { scanQuoted(ec); continue }
+          if (ec === 96) { skipTemplate(); continue }
+          if (ec === 47 && src.charCodeAt(i + 1) === 47) {
+            i += 2
+            while (i < len && src.charCodeAt(i) !== 10) i += 1
+            continue
+          }
+          if (ec === 47 && src.charCodeAt(i + 1) === 42) {
+            i += 2
+            while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i += 1
+            i += 2
+            continue
+          }
+          i += 1
+        }
+        continue
+      }
+      i += 1
+    }
+  }
+  function scanQuoted(q) {
+    const start = i + 1
+    i += 1
+    while (i < len) {
+      if (src.charCodeAt(i) === 92) { i += 2; continue }
+      if (src.charCodeAt(i) === q) {
+        out.push(src.slice(start, i))
+        i += 1
+        return
+      }
+      i += 1
+    }
+  }
+  while (i < len) {
     const ch = src.charCodeAt(i)
-    // Skip // comments
     if (ch === 47 && src.charCodeAt(i + 1) === 47) {
       i += 2
-      while (i < src.length && src.charCodeAt(i) !== 10) i += 1
+      while (i < len && src.charCodeAt(i) !== 10) i += 1
       continue
     }
-    // Skip /* */ comments
     if (ch === 47 && src.charCodeAt(i + 1) === 42) {
       i += 2
-      while (i + 1 < src.length && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i += 1
+      while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i += 1
       i += 2
       continue
     }
-    if (ch === 39 || ch === 34) {
-      const q = ch
-      const start = i + 1
-      i += 1
-      while (i < src.length) {
-        if (src.charCodeAt(i) === 92) { i += 2; continue }
-        if (src.charCodeAt(i) === q) break
-        i += 1
-      }
-      out.push(src.slice(start, i))
-    }
+    if (ch === 96) { skipTemplate(); continue }
+    if (ch === 39 || ch === 34) { scanQuoted(ch); continue }
     i += 1
   }
   return out
@@ -64,10 +101,14 @@ function scanStringLiterals(src) {
 
 const distFiles = []
 walk(process.argv[1], distFiles)
+const srcFiles = []
+walk(process.argv[2], srcFiles)
+
 const dtsFiles = distFiles.filter((f) => f.endsWith(".d.ts"))
 const jsFiles = distFiles.filter((f) => f.endsWith(".js"))
-if (dtsFiles.length === 0 || jsFiles.length === 0) {
-  throw new Error("Missing .js or .d.ts files in unpacked dist/")
+const tsFiles = srcFiles.filter((f) => f.endsWith(".ts"))
+if (dtsFiles.length === 0 || jsFiles.length === 0 || tsFiles.length === 0) {
+  throw new Error("Missing .js, .d.ts, or src/*.ts files in unpacked tarball")
 }
 
 for (const f of dtsFiles) {
@@ -81,7 +122,7 @@ for (const f of dtsFiles) {
   }
 }
 
-for (const f of jsFiles) {
+for (const f of [...jsFiles, ...tsFiles]) {
   for (const lit of scanStringLiterals(readFileSync(f, "utf8"))) {
     if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads")) {
       throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
@@ -89,10 +130,10 @@ for (const f of jsFiles) {
   }
 }
 
-console.log(`Checked ${dtsFiles.length} .d.ts and ${jsFiles.length} .js files: 0 relative .ts, 0 node:, 0 @hyperts/threads`)
-' "$PKG_DIR/dist"
+console.log(`Checked ${dtsFiles.length} .d.ts, ${jsFiles.length} .js, and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 node:, 0 @hyperts/threads`)
+' "$PKG_DIR/dist" "$PKG_DIR/src"
 
-# (b) Verify required package docs & license are packed
+# (b) Verify required package docs & license are packed and private realms/lazy-port are absent
 test -f "$PKG_DIR/LICENSE"
 test -f "$PKG_DIR/README.md"
 test -f "$PKG_DIR/API.md"
@@ -123,9 +164,16 @@ import {
   describeClass,
   start,
 } from "@hyperts/di"
-import { bindId, diArg, takeTables, typeIdFor } from "@hyperts/di/internal"
+import { bindId, diArg, isGlobalModule, moduleMetadataOf, takeTables, typeIdFor } from "@hyperts/di/internal"
 
-if (typeof bindId !== "function" || typeof diArg !== "function" || typeof typeIdFor !== "function" || typeof takeTables !== "function") {
+if (
+  typeof bindId !== "function" ||
+  typeof diArg !== "function" ||
+  typeof typeIdFor !== "function" ||
+  typeof takeTables !== "function" ||
+  typeof moduleMetadataOf !== "function" ||
+  typeof isGlobalModule !== "function"
+) {
   throw new Error("Missing @hyperts/di/internal helpers")
 }
 
@@ -174,7 +222,49 @@ console.log("ESM runtime lifecycle check passed (0 external deps installed)")
 '
 )
 
-# (d) Strict TypeScript consumer check with ZERO @types/node AND ZERO DOM lib (pure ES2023 + ESNext.Disposable, NodeNext)
+# (d) Zero-dep browser/worker restricted-global runtime check (no process, Buffer, require, or global)
+(
+  cd "$CONSUMER_DIR"
+  node --experimental-vm-modules -e '
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import vm from "node:vm"
+
+const distDir = resolve("node_modules/@hyperts/di/dist")
+const context = vm.createContext({
+  // Browser/Worker subset only: intentionally NO process, Buffer, require, __dirname, or global
+  AbortController,
+})
+const cache = new Map()
+function loadModule(specifier) {
+  const filename = specifier.startsWith("./") ? specifier.slice(2) : specifier
+  let mod = cache.get(filename)
+  if (mod === undefined) {
+    const code = readFileSync(resolve(distDir, filename), "utf8")
+    mod = new vm.SourceTextModule(code, { context, identifier: filename })
+    cache.set(filename, mod)
+  }
+  return mod
+}
+const entry = loadModule("index.js")
+await entry.link((specifier) => loadModule(specifier))
+await entry.evaluate()
+
+const { Injectable, Module, describeClass, start } = entry.namespace
+class Greeter { hello() { return "browser-ok" } }
+Injectable()(Greeter)
+class App { constructor(g) { this.g = g } }
+describeClass(App, { params: [Greeter] })
+class Root {}
+Module({ providers: [Greeter, App] })(Root)
+const c = await start(Root)
+if (c.getClass(App).g.hello() !== "browser-ok") throw new Error("Restricted-global check failed")
+await c.close()
+console.log("Restricted-global (browser/worker) VM runtime check passed")
+'
+)
+
+# (e) Strict TypeScript consumer check with ZERO @types/node AND ZERO DOM lib (pure ES2023 + ESNext.Disposable, NodeNext + exactOptionalPropertyTypes + noUncheckedIndexedAccess)
 cat > "$CONSUMER_DIR/check-universal.ts" <<'EOF'
 import {
   Injectable,
@@ -187,7 +277,7 @@ import {
   type AbortSignalLike,
   type Container,
 } from '@hyperts/di'
-import { bindId, diArg, takeTables, typeIdFor } from '@hyperts/di/internal'
+import { bindId, diArg, isGlobalModule, moduleMetadataOf, takeTables, typeIdFor } from '@hyperts/di/internal'
 
 class Greeter {
   hello(name: string): string {
@@ -197,9 +287,12 @@ class Greeter {
 Injectable()(Greeter)
 
 class AppService implements OnModuleDestroy {
-  constructor(private readonly greeter: Greeter) {}
+  readonly #greeter: Greeter
+  constructor(greeter: Greeter) {
+    this.#greeter = greeter
+  }
   run(): string {
-    return this.greeter.hello('hyper-di')
+    return this.#greeter.hello('hyper-di')
   }
   onModuleDestroy(): void {}
 }
@@ -214,13 +307,15 @@ Module({ providers: [Greeter, AppService] })(AppModule)
 
 export async function boot(signal?: AbortSignalLike): Promise<Container> {
   checkModuleGraph(AppModule)
-  await checkStart(AppModule)
+  await checkStart(AppModule, { signal })
   const c = await start(AppModule, { signal })
   void c.getClass(AppService).run()
   void bindId
   void diArg
   void typeIdFor
   void takeTables
+  void moduleMetadataOf
+  void isGlobalModule
   return c
 }
 EOF
@@ -233,6 +328,9 @@ cat > "$CONSUMER_DIR/tsconfig.universal.json" <<'EOF'
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "erasableSyntaxOnly": true,
     "skipLibCheck": false,
     "noEmit": true,
     "types": []
@@ -243,7 +341,7 @@ EOF
 
 (cd "$CONSUMER_DIR" && "$ROOT_DIR/node_modules/.bin/tsc" -p tsconfig.universal.json)
 
-# (e) Strict Web/Browser (Bundler + DOM AbortController) TypeScript consumer check with ZERO @types/node
+# (f) Strict Web/Browser (Bundler + DOM AbortController) TypeScript consumer check with ZERO @types/node
 cat > "$CONSUMER_DIR/check-web.ts" <<'EOF'
 import { Injectable, Module, describeClass, start } from '@hyperts/di'
 
@@ -253,7 +351,10 @@ class Store {
 }
 
 class ViewModel {
-  constructor(readonly store: Store) {}
+  readonly store: Store
+  constructor(store: Store) {
+    this.store = store
+  }
 }
 describeClass(ViewModel, { params: [Store] })
 
@@ -278,6 +379,9 @@ cat > "$CONSUMER_DIR/tsconfig.web.json" <<'EOF'
     "moduleResolution": "Bundler",
     "experimentalDecorators": true,
     "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "erasableSyntaxOnly": true,
     "skipLibCheck": false,
     "noEmit": true,
     "types": []

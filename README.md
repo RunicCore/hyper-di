@@ -1,6 +1,6 @@
 # `@hyperts/di` (`RunicCore/hyper-di`)
 
-Zero-dependency, NestJS-shaped dependency injection container for **Web browsers**, **Node.js**, **Edge/Workers**, and **HyperTS native**. The entire module graph is checked before any constructor runs, lookups use a prebuilt O(1) dense slot table, and there is zero runtime `reflect-metadata`.
+Zero-dependency, NestJS-shaped dependency injection container for **Web browsers**, **Node.js**, **Edge/Workers**, and **HyperTS native**. The entire module graph is checked before any constructor runs, lookups use prebuilt O(1) dense tables, and there is zero runtime `reflect-metadata`.
 
 ## Quick Start
 
@@ -15,10 +15,14 @@ class Greeter {
 }
 
 class AppService implements OnModuleDestroy {
-  constructor(private readonly greeter: Greeter) {}
+  readonly #greeter: Greeter
+
+  constructor(greeter: Greeter) {
+    this.#greeter = greeter
+  }
 
   run(): string {
-    return this.greeter.hello('hyper-di')
+    return this.#greeter.hello('hyper-di')
   }
 
   onModuleDestroy(): void {
@@ -50,11 +54,11 @@ console.log(container.getClass(AppService).run())
 
 ## Key Features
 
-- **Fail before construction:** `checkModuleGraph` validates missing providers, ambiguous tokens, module/provider cycles, and invalid scopes before running a single constructor or opening a single socket.
-- **O(1) dense slot table:** `container.get`, `container.getClass`, `container.resolve`, and `container.resolveClass` resolve tokens via a prebuilt dense table instead of linear scans.
+- **Fail before construction:** `checkModuleGraph` and `checkStart` validate missing providers, ambiguous tokens, module/provider cycles, and invalid scopes before running a single constructor or opening a single socket.
+- **O(1) lookups:** `Container` and `ModuleRef` resolve singletons via a prebuilt dense `SlotTable` and transient providers via a prebuilt `ProviderLookup` (including generic `TypeId` base-class fallback).
 - **Zero `reflect-metadata`:** Uses explicit `describeClass(...)` or build-time rewrites (`@exprtlabs/golem-di`, `@hyperts/compiler`, `@hyperts/ui`).
 - **Stage 3 & legacy decorators:** `Module`, `Global`, and `Injectable` support both legacy `experimentalDecorators` and TC39 Stage 3 class decorators.
-- **Explicit disposal & cancellation:** `Container` implements `[Symbol.asyncDispose]()`, and `start()` accepts `{ signal?: AbortSignalLike }`.
-- **Strict scope rules:** `Scope.DEFAULT` (singleton) and `Scope.TRANSIENT` are supported; `Scope.REQUEST` is consistently refused.
+- **Explicit disposal & cancellation:** `Container` implements `[Symbol.asyncDispose]()`, and `start()` / `checkStart()` accept `{ signal?: AbortSignalLike }`.
+- **Strict scope rules:** `Scope.DEFAULT` (singleton) and `Scope.TRANSIENT` are supported; `Scope.REQUEST` and transient controllers are consistently refused.
 
 See [API.md](./API.md) for the complete reference.

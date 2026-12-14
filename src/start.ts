@@ -5,8 +5,8 @@
 // (see lifecycle.ts). When creation or a start hook fails, the shutdown hooks of what had been made run before the start rejects (`cleanUpFailedStart`).
 // `close` runs the shutdown hooks of the container.
 import type { ClassToken, LazyModuleSource, Token } from './declarations.ts'
-import { buildProviderMap, buildSlotTable, createProviders, getFromSlotTable, getFromSlotTableClass, lookupNodesOf, providerFor, releaseProviderEntries, resolveByClass, resolveByToken, sharedTokens } from './create.ts'
-import type { Created, Instance, SlotTable } from './create.ts'
+import { buildProviderLookup, buildSlotTable, createProviders, getFromSlotTable, getFromSlotTableClass, lookupNodesOf, providerFor, releaseProviderEntries, resolveByClass, resolveByToken, sharedTokens } from './create.ts'
+import type { Created, Instance, ProviderLookup, SlotTable } from './create.ts'
 import { ModuleGraphError, inspectModuleGraph } from './graph.ts'
 import type { ModuleGraph } from './graph.ts'
 import { LazyModuleLoader, inspectLazyModules, lazyCoreModule, lazyEntriesOnDemand, portAttach } from './lazy.ts'
@@ -22,7 +22,7 @@ const noStop = (): void => undefined
 /** The ports that a start serves: a second start on one of them would take requests from the first. */
 const servedPorts = new WeakSet<LazyPort>()
 
-/** What a share of the container needs from the realms entry (`@hyperts/di/realms`), which freezes the instances: this file imports nothing from the threads library. */
+/** Hook invoker passed by a host multi-realm bridge (`@hyperts/di/internal`) to run shutdown hooks on frozen copies: this file imports nothing from any threads library. */
 export type HookInvoke = (index: number, kind: HookKind, signal: string | undefined) => unknown
 
 /**
@@ -65,25 +65,25 @@ export function takeTables(container: Container): Taken {
 
 export interface StartOptions {
   /**
-   * Sends every lazy load to the main realm on this channel (T-2397): the loader that the providers ask for holds only its send end, and the lazy state stays here, served
-   * from the receive end, so the loader can be shared with other realms. Without it the loader holds the lazy state, as at level 1 and with no channel. A port that `lazyPort` made
-   * is closed by `Container.close` after the shutdown hooks, and by a start whose hooks fail; the owner closes it after any other failed start. Until then the start serves it, and a load that comes late is refused as a load at level 1 is.
+   * Sends every lazy load to the main realm on this channel: the loader that the providers ask for holds only its send end, and the lazy state stays here, served
+   * from the receive end, so the loader can be shared with other realms. Without it the loader holds the lazy state, with no channel. A host port (`@hyperts/di/internal`)
+   * is closed by `Container.close` after the shutdown hooks, and by a start whose hooks fail; the owner closes it after any other failed start.
    * A port serves one start: a second start on it is refused by name.
    */
-  readonly loads?: LazyPort
+  readonly loads?: LazyPort | undefined
   /**
    * Tokens whose value the caller gives at each `Container.resolve` call (a transient class that asks for one passes the graph check). No other provider can ask for them: the
    * start fails by name when one does.
    */
-  readonly supplied?: readonly Token[]
+  readonly supplied?: readonly Token[] | undefined
   /**
    * The build ran `checkStart` over this graph and its lazy modules, and found no problem: the start calls no function that `lazyModules` lists, so a browser downloads no lazy
    * code now. A listed function is called at its first `load`, which walks the module that it gives (`lazyEntriesOnDemand`). Without it (the default) the start calls every
    * listed function and checks the lazy modules itself. Set only by a build that did the check: it is not a way to skip it.
    */
-  readonly lazyChecked?: boolean
+  readonly lazyChecked?: boolean | undefined
   /** Optional AbortSignal to cancel startup before provider creation or between lifecycle init hooks. */
-  readonly signal?: AbortSignalLike
+  readonly signal?: AbortSignalLike | undefined
 }
 
 /** Structural subset of the standard `AbortSignal` (Web, Node.js, Workers, Deno, Bun, and HyperTS) so `@hyperts/di` needs neither `@types/node` nor `lib.dom`. */
@@ -94,8 +94,10 @@ export interface AbortSignalLike {
 }
 
 /** The graph check of a start, which also reads the lazy modules: the same text as the one that `start` throws. Nothing is created and no hook runs. */
-export async function checkStart(root: Parameters<typeof inspectModuleGraph>[0], options: Pick<StartOptions, 'supplied'> = {}): Promise<void> {
+export async function checkStart(root: Parameters<typeof inspectModuleGraph>[0], options: Pick<StartOptions, 'supplied' | 'signal'> = {}): Promise<void> {
+  options.signal?.throwIfAborted()
   await inspectStart(root, new LazyModuleLoader({ kind: 'scope', scope: {}, bound: undefined }), options.supplied ?? [], { lazyChecked: false })
+  options.signal?.throwIfAborted()
 }
 
 async function inspectStart(
@@ -118,43 +120,56 @@ async function inspectStart(
  */
 export async function start(root: Parameters<typeof inspectModuleGraph>[0], options: StartOptions = {}): Promise<Container> {
   options.signal?.throwIfAborted()
-  const scope: LazyScope = {}
-  const readiness: Readiness = { ready: false }
-  const loader = new LazyModuleLoader(options.loads === undefined ? { kind: 'scope', scope, bound: undefined } : { kind: 'channel', loads: options.loads.sender, bound: undefined }, readiness)
-  const suppliedTokens = options.supplied ?? []
-  const { core, inspected, lazy } = await inspectStart(root, loader, suppliedTokens, { lazyChecked: options.lazyChecked === true })
-  options.signal?.throwIfAborted()
-  // The requests are served from here on, so a hook that loads through the channel is answered; a start that fails refuses them (`scope.refused`). A fault of the port
-  // is nobody's to catch: the rejection stops the process, as an unhandled one does.
+  let loadsAttach: ((scope: LazyScope) => void) | undefined
   if (options.loads !== undefined) {
-    const attach = portAttach.get(options.loads)
-    if (attach === undefined) {
-      throw new TypeError('start() was given a loads port that nothing serves: its requests would never be answered. Fix: make the port with lazyPort.')
+    loadsAttach = portAttach.get(options.loads)
+    if (loadsAttach === undefined) {
+      throw new TypeError('start() was given a loads port that nothing serves: its requests would never be answered. Fix: make the port with a supported host lazyPort.')
     }
     if (servedPorts.has(options.loads)) {
       throw new TypeError('start() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
     }
+  }
+  const scope: LazyScope = {}
+  const readiness: Readiness = { ready: false }
+  const loader = new LazyModuleLoader(options.loads === undefined ? { kind: 'scope', scope, bound: undefined } : { kind: 'channel', loads: options.loads.sender, bound: undefined }, readiness)
+  const suppliedTokens = [...new Set(options.supplied ?? [])]
+  const { core, inspected, lazy } = await inspectStart(root, loader, suppliedTokens, { lazyChecked: options.lazyChecked === true })
+  options.signal?.throwIfAborted()
+  // The requests are served from here on, so a hook that loads through the channel is answered; a start that fails refuses them (`scope.refused`).
+  if (options.loads !== undefined && loadsAttach !== undefined) {
+    if (servedPorts.has(options.loads)) {
+      throw new TypeError('start() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
+    }
     servedPorts.add(options.loads)
-    attach(scope)
+    loadsAttach(scope)
   }
   const order = nestModuleOrder(inspected.root)
+  const coreNode = order.creation.find((node) => node.ref === core)
   // A load after the failure would make instances that no cleanup closes: the loader refuses from the moment that the cleanup begins (also while the providers are made).
-  const created = await createProviders(order.creation, new Map(), (made, error) => {
-    scope.refused = { kind: 'failed-start', root: inspected.root.name }
-    scope.endPort?.()
-    return cleanUpFailedStart(order.hooks, made, error)
-  })
+  const created = await createProviders(
+    order.creation,
+    new Map(),
+    (made, error) => {
+      scope.refused = { kind: 'failed-start', root: inspected.root.name }
+      scope.endPort?.()
+      return cleanUpFailedStart(order.hooks, made, error)
+    },
+    options.signal,
+  )
   // The loader's module is internal: the graph that the container shows holds the modules of the program only.
   const imports = inspected.root.imports
-  imports.splice(imports.findIndex((node) => node.ref === core), 1)
+  const coreImportIndex = imports.findIndex((node) => node.ref === core)
+  if (coreImportIndex >= 0) imports.splice(coreImportIndex, 1)
   const graph: ModuleGraph = { root: inspected.root, modules: inspected.modules.filter((node) => node.ref !== core) }
   releaseProviderEntries(order.creation)
   lazy.releaseModules(order.creation)
   const loaded: ShutdownPlan[] = []
   const rootProviders = order.creation.flatMap((node) => node.providers)
   const lookupNodes = lookupNodesOf(order.creation)
-  const loaderNode = rootProviders.find((provider) => provider.explicit === LazyModuleLoader)
-  const suppliedNodes = new Map(suppliedTokens.map((token) => [token, providerFor(rootProviders, token)]))
+  const coreProviders = coreNode?.providers ?? []
+  const loaderNode = coreProviders.find((provider) => provider.explicit === LazyModuleLoader)
+  const suppliedNodes = new Map(suppliedTokens.map((token) => [token, providerFor(coreProviders, token)]))
   const ready = { lazy, instances: created.instances, supplied: suppliedNodes, shutdown: loaded }
   scope.ready = ready
   readiness.ready = true
@@ -170,13 +185,13 @@ export async function start(root: Parameters<typeof inspectModuleGraph>[0], opti
   }
   const shutdown = await runStartHooks(order.hooks, created, { loaded, stop: stopStart }, options.signal)
   const slotTable = buildSlotTable(lookupNodes, created.instances)
-  const rootProviderMap = buildProviderMap(rootProviders)
+  const rootProviderLookup = buildProviderLookup(rootProviders)
 
   return new Container(
     {
       graph,
       rootProviders,
-      rootProviderMap,
+      rootProviderLookup,
       lookupNodes,
       suppliedNodes,
       loaderNode,
@@ -186,9 +201,9 @@ export async function start(root: Parameters<typeof inspectModuleGraph>[0], opti
       root: inspected.root.name,
       lazy,
       scope,
-      ready
+      ready,
     },
-    { kind: 'local', created, slotTable, shutdown }
+    { kind: 'local', created, slotTable, shutdown },
   )
 }
 
@@ -196,7 +211,7 @@ export async function start(root: Parameters<typeof inspectModuleGraph>[0], opti
 interface Parts {
   readonly graph: ModuleGraph
   readonly rootProviders: readonly ProviderNode[]
-  readonly rootProviderMap: ReadonlyMap<Token, ProviderNode>
+  readonly rootProviderLookup: ProviderLookup
   /** What `get` looks in: the root providers and the controllers, as `app.get` of NestJS finds a controller. The share reads it too, so the view gives a controller as `get` does. `rootProviders` stays for `resolve`, the supplied tokens and the loader. */
   readonly lookupNodes: readonly ProviderNode[]
   readonly suppliedNodes: ReadonlyMap<Token, ProviderNode>
@@ -216,6 +231,8 @@ export class Container {
   readonly #parts: Parts
   /** What the container reads and closes with: its own made instances until a share (`takeTables`) succeeds, then the copies. */
   #tables: Tables
+  /** In-flight close promise so concurrent `close()` calls coalesce instead of racing hooks. */
+  #closing: Promise<void> | undefined
 
   /** @internal Constructed by `start()`. */
   constructor(parts: Parts, tables: Tables) {
@@ -236,13 +253,13 @@ export class Container {
   async resolve<T = unknown>(token: Token, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
     const tables = this.#tables
     if (tables.kind === 'shared') throw new TypeError(resolveAfterShare)
-    return resolveByToken<T>(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderMap)
+    return resolveByToken<T>(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
   }
 
   async resolveClass<T>(token: ClassToken<T>, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
     const tables = this.#tables
     if (tables.kind === 'shared') throw new TypeError(resolveAfterShare)
-    return resolveByClass(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderMap)
+    return resolveByClass(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
   }
 
   load(source: LazyModuleSource): Promise<ModuleRef> {
@@ -250,14 +267,20 @@ export class Container {
   }
 
   // The lazy loads close first, the newest first: a lazy provider can ask for a root provider, never the other way round.
-  async close(signal?: string, stop: () => unknown = noStop): Promise<void> {
-    try {
-      await this.#parts.refuseLoads('closed')
-      const tables = this.#tables
-      await runShutdown([...this.#parts.loaded].reverse().concat([tables.shutdown]), signal, stop)
-    } finally {
-      this.#parts.scope.endPort?.()
-    }
+  close(signal?: string, stop: () => unknown = noStop): Promise<void> {
+    if (this.#closing !== undefined) return this.#closing
+    const run = (async (): Promise<void> => {
+      try {
+        await this.#parts.refuseLoads('closed')
+        const tables = this.#tables
+        await runShutdown([...this.#parts.loaded].reverse().concat([tables.shutdown]), signal, stop)
+      } finally {
+        this.#parts.scope.endPort?.()
+        this.#closing = undefined
+      }
+    })()
+    this.#closing = run
+    return run
   }
 
   [Symbol.asyncDispose](): Promise<void> {

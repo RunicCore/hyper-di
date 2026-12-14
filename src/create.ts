@@ -15,10 +15,20 @@
 //
 // `existing` holds the instances that were made before (the root graph, for a lazy module): an ask for one of them gets that object and makes no
 // second one, and `instances` of the result holds only the providers that this call made.
-import { factoryOf, Scope, tokenName } from './declarations.ts'
+import { factoryOf, genericBaseOf, Scope, tokenName } from './declarations.ts'
 import type { ClassToken, Token } from './declarations.ts'
 import { modulePath } from './graph.ts'
 import type { ModuleNode, ProviderNode } from './graph.ts'
+
+interface SignalLike {
+  readonly aborted: boolean
+  readonly reason?: unknown
+  throwIfAborted(): void
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled provider kind: ${String(value)}`)
+}
 
 /** A hook that failed while a failed start cleaned up: `path` goes from the root module to the hook, `cause` is what it threw. */
 export interface ShutdownFailure {
@@ -41,8 +51,7 @@ export class StartError extends Error {
   }
 }
 
-/** What a container holds for a provider: any object, as the class of the provider made it. A named type, because the shared form of a container (`@hyperts/di/realms`) types its tables with `Shared<Instance>`. */
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+/** What a container holds for a provider: any object, as the class of the provider made it. A named type for host multi-realm bridges (`@hyperts/di/internal`). */
 export interface Instance {}
 
 /**
@@ -53,18 +62,58 @@ export function lookupNodesOf(creation: readonly ModuleNode[]): readonly Provide
   return creation.flatMap((node) => [...node.providers, ...node.controllers])
 }
 
+/** Prebuilt O(1) provider lookup table: exact token map + generic base class fallback matching `graph.ts` (`genericProviders`). */
+export interface ProviderLookup {
+  readonly byToken: ReadonlyMap<Token, ProviderNode>
+  readonly genericBases: ReadonlyMap<Function, ProviderNode>
+}
+
+/** Builds a dense O(1) `ProviderLookup` once for `providers`: explicit bindings take precedence over offered tokens, and generic `TypeId` tokens fall back to the provider of their base class (excluding subclasses). */
+export function buildProviderLookup(providers: readonly ProviderNode[]): ProviderLookup {
+  const byToken = new Map<Token, ProviderNode>()
+  const genericBases = new Map<Function, ProviderNode>()
+  for (const provider of providers) {
+    for (const token of provider.offers) {
+      if (!byToken.has(token)) byToken.set(token, provider)
+    }
+    if (provider.explicit === undefined && provider.cls !== undefined && !genericBases.has(provider.cls)) {
+      genericBases.set(provider.cls, provider)
+    }
+  }
+  for (const provider of providers) {
+    if (provider.explicit === undefined) continue
+    const current = byToken.get(provider.explicit)
+    if (current === undefined || current.explicit !== provider.explicit) byToken.set(provider.explicit, provider)
+    if (typeof provider.explicit === 'function') {
+      const curGeneric = genericBases.get(provider.explicit)
+      if (curGeneric === undefined || curGeneric.explicit !== provider.explicit) genericBases.set(provider.explicit, provider)
+    }
+  }
+  return { byToken, genericBases }
+}
+
+/** O(1) lookup of a provider by exact token or generic base class fallback. */
+export function lookupProvider(lookup: ProviderLookup, token: Token): ProviderNode | undefined {
+  const exact = lookup.byToken.get(token)
+  if (exact !== undefined) return exact
+  const base = genericBaseOf(token)
+  return base === undefined ? undefined : lookup.genericBases.get(base)
+}
+
 /**
- * Each token that a provider of `nodes` offers, once, with the number of the one instance that `providerFor` names for it: the one decision of what a view holds. A provider with no number (a transient one, or the loader,
+ * Each token that a provider of `nodes` offers, once, with the number of the one instance that `lookupProvider` names for it: the one decision of what a view holds. A provider with no number (a transient one, or the loader,
  * which a share leaves out of `numbered`) has no instance to share, so its tokens are left out.
  */
 export function sharedTokens(nodes: readonly ProviderNode[], numbered: ReadonlyMap<ProviderNode, number>): { readonly token: Token; readonly index: number }[] {
+  const lookup = buildProviderLookup(nodes)
   const tokens: { readonly token: Token; readonly index: number }[] = []
   const seen = new Set<Token>()
   for (const provider of nodes) {
     for (const token of provider.explicit === undefined ? provider.offers : [provider.explicit, ...provider.offers]) {
       if (seen.has(token)) continue
       seen.add(token)
-      const named = providerFor(nodes, token)
+      const named = lookupProvider(lookup, token)
+      if (named === undefined) continue
       const index = numbered.get(named)
       if (named.scope !== Scope.TRANSIENT && index !== undefined) tokens.push({ token, index })
     }
@@ -72,34 +121,20 @@ export function sharedTokens(nodes: readonly ProviderNode[], numbered: ReadonlyM
   return tokens
 }
 
-const REQUEST_SCOPE_ERROR = 'Scope.REQUEST is not supported. Fix: keep the per-request state in a RequestLocal<T> and give the provider the default scope.'
+const REQUEST_SCOPE_ERROR = 'Scope.REQUEST, which is not supported. Fix: keep the per-request state in a RequestLocal<T> and give the provider the default scope.'
 
-/** Prebuilt O(1) token-to-slot table: maps each token to a dense slot index into `providers` and `instances` (replacing O(N) `providers.find(...)` scans). */
+/** Prebuilt O(1) token-to-slot table: maps each token (and generic base class fallback) to a dense slot index into `providers` and `instances`. */
 export interface SlotTable {
   readonly slots: ReadonlyMap<Token, number>
+  readonly genericSlots: ReadonlyMap<Function, number>
   readonly providers: readonly ProviderNode[]
   readonly instances: unknown[]
-}
-
-/** Builds a dense O(1) token-to-provider map once for `providers`: explicit bindings take precedence over offered tokens, matching `providerFor`. */
-export function buildProviderMap(providers: readonly ProviderNode[]): Map<Token, ProviderNode> {
-  const map = new Map<Token, ProviderNode>()
-  for (const provider of providers) {
-    for (const token of provider.offers) {
-      if (!map.has(token)) map.set(token, provider)
-    }
-  }
-  for (const provider of providers) {
-    if (provider.explicit === undefined) continue
-    const current = map.get(provider.explicit)
-    if (current === undefined || current.explicit !== provider.explicit) map.set(provider.explicit, provider)
-  }
-  return map
 }
 
 /** Builds a dense O(1) `SlotTable` once for a container's lookup providers and instance map. */
 export function buildSlotTable(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>): SlotTable {
   const slots = new Map<Token, number>()
+  const genericSlots = new Map<Function, number>()
   const inst: unknown[] = new Array(providers.length)
   for (let i = 0; i < providers.length; i++) {
     const provider = providers[i]
@@ -108,6 +143,9 @@ export function buildSlotTable(providers: readonly ProviderNode[], instances: Re
     for (const token of provider.offers) {
       if (!slots.has(token)) slots.set(token, i)
     }
+    if (provider.explicit === undefined && provider.cls !== undefined && !genericSlots.has(provider.cls)) {
+      genericSlots.set(provider.cls, i)
+    }
   }
   for (let i = 0; i < providers.length; i++) {
     const provider = providers[i]
@@ -115,12 +153,21 @@ export function buildSlotTable(providers: readonly ProviderNode[], instances: Re
     const cur = slots.get(provider.explicit)
     const curProvider = cur === undefined ? undefined : providers[cur]
     if (curProvider === undefined || curProvider.explicit !== provider.explicit) slots.set(provider.explicit, i)
+    if (typeof provider.explicit === 'function') {
+      const curGeneric = genericSlots.get(provider.explicit)
+      const curGenericProvider = curGeneric === undefined ? undefined : providers[curGeneric]
+      if (curGenericProvider === undefined || curGenericProvider.explicit !== provider.explicit) genericSlots.set(provider.explicit, i)
+    }
   }
-  return { slots, providers, instances: inst }
+  return { slots, genericSlots, providers, instances: inst }
 }
 
 function slotLookup(table: SlotTable, token: Token, where = ''): { readonly value: unknown; readonly label: string } {
-  const slot = table.slots.get(token)
+  let slot = table.slots.get(token)
+  if (slot === undefined) {
+    const base = genericBaseOf(token)
+    if (base !== undefined) slot = table.genericSlots.get(base)
+  }
   if (slot === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
   const found = table.providers[slot]
   if (found === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
@@ -141,30 +188,11 @@ export function getFromSlotTableClass<T>(table: SlotTable, token: ClassToken<T>,
   return classTokenValue(found.value, token, found.label, where)
 }
 
-/** The provider of `providers` that `token` names: by its explicit token, else the one that offers it. */
+/** The provider of `providers` that `token` names: by its explicit token, else the one that offers it, else generic base class fallback. */
 export function providerFor(providers: readonly ProviderNode[], token: Token, where = ''): ProviderNode {
-  const found = providers.find((provider) => provider.explicit === token) ?? providers.find((provider) => provider.offers.includes(token))
+  const found = lookupProvider(buildProviderLookup(providers), token)
   if (found === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
   return found
-}
-
-function providerLookup(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: Token, where = ''): { readonly value: unknown; readonly label: string } {
-  const found = providerFor(providers, token, where)
-  if (found.scope === Scope.REQUEST) throw new Error(`${found.label} has ${REQUEST_SCOPE_ERROR}`)
-  if (found.scope === Scope.TRANSIENT) throw new Error(`${found.label} is transient: it has no shared instance, each injection gets its own. Fix: Container.resolve makes one.`)
-  return { value: instances.get(found), label: found.label }
-}
-
-/** The one instance of a provider of `providers`, by its token (a class, a `provide` token, or an interface that one provider offers). A transient provider has none. */
-export function instanceOf<T>(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: Token, where = ''): T {
-  const found = providerLookup(providers, instances, token, where)
-  return tokenValue<T>(found.value, token, found.label, where)
-}
-
-/** The one instance of a provider of `providers` by its class constructor token, narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
-export function instanceOfClass<T>(providers: readonly ProviderNode[], instances: ReadonlyMap<ProviderNode, unknown>, token: ClassToken<T>, where = ''): T {
-  const found = providerLookup(providers, instances, token, where)
-  return classTokenValue(found.value, token, found.label, where)
 }
 
 export interface Created {
@@ -227,14 +255,29 @@ export function releaseModuleEntries(modules: readonly ModuleNode[]): void {
  * One run of making providers: the schedule state (slots, the first failure, the slots still pending). `existing` holds made instances. `supplied` holds the value that the
  * caller gives for a provider: an ask for it gets that value, also when it is transient, and nothing makes it.
  */
-function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: ReadonlyMap<ProviderNode, unknown>) {
+function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: ReadonlyMap<ProviderNode, unknown>, signal?: SignalLike) {
   let failure: StartError | undefined
+  let stopped = false
+  const checkSignal = (): void => {
+    if (signal === undefined) return
+    try {
+      signal.throwIfAborted()
+    } catch (err) {
+      stopped = true
+      throw err
+    }
+  }
   const fail = (path: readonly string[], cause: unknown): never => {
-    failure ??= new StartError(path, `${path[path.length - 1]} of ${path[path.length - 2]} threw: ${describeThrown(cause)}`, { cause })
+    stopped = true
+    const step = path[path.length - 1] ?? 'step'
+    const owner = path[path.length - 2] ?? 'provider'
+    failure ??= new StartError(path, `${step} of ${owner} threw: ${describeThrown(cause)}`, { cause })
     throw failure
   }
   const attemptNow = (path: readonly string[], call: () => unknown): unknown => {
     if (failure !== undefined) throw failure
+    checkSignal()
+    if (stopped) throw new Error('Container creation stopped')
     try {
       return call()
     } catch (cause) {
@@ -249,6 +292,7 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
   const place = (provider: ProviderNode, step: string): string[] => [...modulePath(provider.module), provider.label, step]
 
   function construct(provider: ProviderNode, args: unknown[]): Slot {
+    checkSignal()
     switch (provider.kind) {
       case 'value':
         return { value: useValueOf(provider.entry) }
@@ -260,12 +304,15 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
         // A factory result that has a `then` is awaited, as NestJS does.
         return isThenable(made) ? Promise.resolve(made).then((value) => ({ value }), (cause: unknown) => fail(path, cause)) : { value: made }
       }
-      default: {
+      case 'class':
+      case 'controller': {
         const { cls } = provider
         if (cls === undefined) throw new TypeError(`${provider.label} is a ${provider.kind} provider with no class`)
         const factory = factoryOf(cls)
         return { value: attemptNow(place(provider, 'constructor'), () => (factory !== undefined ? factory(args) : Reflect.construct(cls, args))) }
       }
+      default:
+        return assertNever(provider.kind)
     }
   }
   /** Makes the provider once every ask has settled: at once when none is pending. */
@@ -274,8 +321,8 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
     const values: unknown[] = asks.map((ask) => (isBox(ask) ? ask.value : undefined))
     const waiting: Promise<void>[] = []
     for (let i = 0; i < asks.length; i++) {
-      const ask = asks[i]!
-      if (!isBox(ask)) {
+      const ask = asks[i]
+      if (ask !== undefined && !isBox(ask)) {
         waiting.push(
           ask.then((box) => {
             values[i] = box.value
@@ -283,7 +330,10 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
         )
       }
     }
-    return Promise.all(waiting).then(() => construct(provider, values))
+    return Promise.all(waiting).then(() => {
+      checkSignal()
+      return construct(provider, values)
+    })
   }
   const askOf = (asked: ProviderNode | null): Slot => {
     if (asked === null) return { value: undefined }
@@ -295,14 +345,14 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
 
   /** Every slot that is still pending when it is made, also one whose asker then threw: a failed start handles each one's late rejection (see the end of the start). */
   const pending: Promise<Box>[] = []
-  /** Records the value when the slot settles, and returns the slot. A value that settles after the first failure is not recorded. */
+  /** Records the value when the slot settles, and returns the slot. A value that settles after the first failure or abort is not recorded. */
   function keep(slot: Slot, record: (value: unknown) => void): Slot {
     if (isBox(slot)) {
-      record(slot.value)
+      if (!stopped) record(slot.value)
       return slot
     }
     const kept = slot.then((box) => {
-      if (failure === undefined) record(box.value)
+      if (!stopped && failure === undefined) record(box.value)
       return box
     })
     pending.push(kept)
@@ -330,6 +380,8 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
     moduleInstances,
     async attempt<T>(path: readonly string[], call: () => T | Promise<T>): Promise<T> {
       if (failure !== undefined) throw failure
+      checkSignal()
+      if (stopped) throw new Error('Container creation stopped')
       try {
         return await call()
       } catch (cause) {
@@ -338,42 +390,48 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
     },
   }
 
-  /** Marks every slot still pending as handled: after a failure their late rejections are nobody's. */
+  /** Marks every slot still pending as handled: after a failure or abort their late rejections are nobody's. */
   const quiet = (): void => {
+    stopped = true
     for (const slot of pending) slot.catch(() => undefined)
   }
   const release = (): void => {
     slots.clear()
     pending.length = 0
   }
-  return { created, attemptNow, ensure, createTransient, quiet, release, settle: () => Promise.all(pending) }
+  return { created, attemptNow, ensure, createTransient, quiet, release, checkSignal, settle: () => Promise.all(pending) }
 }
 
 /**
- * Creates the providers of `modules`, in the order given. Resolves when all are made; rejects with the first `StartError`.
+ * Creates the providers of `modules`, in the order given. Resolves when all are made; rejects with the first `StartError` or abort reason.
  * On a failure `onFailure` gets what had been made until then, with the error, and is awaited before the rejection.
  */
 export async function createProviders(
   modules: readonly ModuleNode[],
   existing: ReadonlyMap<ProviderNode, unknown> = new Map(),
   onFailure?: (made: Created, error: unknown) => Promise<void>,
+  signal?: SignalLike,
 ): Promise<Created> {
-  const { created, attemptNow, ensure, quiet, release, settle } = newCreation(existing, new Map())
+  const { created, attemptNow, ensure, quiet, release, checkSignal, settle } = newCreation(existing, new Map(), signal)
   try {
     for (const node of modules) {
+      checkSignal()
       const cls = typeof node.ref === 'function' ? node.ref : node.ref.module
       const factory = factoryOf(cls)
       created.moduleInstances.set(node, attemptNow([...modulePath(node), 'constructor'], () => (factory !== undefined ? factory([]) : Reflect.construct(cls, []))))
       for (const provider of node.providers) {
+        checkSignal()
         if (provider.scope === Scope.REQUEST) throw new Error(`${provider.label} has ${REQUEST_SCOPE_ERROR}`)
         if (provider.scope !== Scope.TRANSIENT) ensure(provider)
       }
       for (const controller of node.controllers) {
+        checkSignal()
         if (controller.scope === Scope.REQUEST) throw new Error(`${controller.label} has ${REQUEST_SCOPE_ERROR}`)
         ensure(controller)
       }
     }
     await settle()
+    checkSignal()
     release()
   } catch (error) {
     // The first failure is the one reported. The providers that were still waiting are not made (the failure stops them); do not leave their rejections unhandled.
@@ -411,9 +469,9 @@ async function resolveRaw(
   token: Token,
   supplied: ReadonlyMap<Token, unknown>,
   where = '',
-  providerMap?: ReadonlyMap<Token, ProviderNode>,
+  providerLookup?: ProviderLookup,
 ): Promise<{ readonly value: unknown; readonly label: string }> {
-  const provider = providerMap !== undefined ? providerMap.get(token) : providerFor(providers, token, where)
+  const provider = providerLookup !== undefined ? lookupProvider(providerLookup, token) : providerFor(providers, token, where)
   if (provider === undefined) throw new Error(`No provider offers ${tokenName(token)}${where}.`)
   if (provider.scope === Scope.REQUEST) throw new Error(`${provider.label} has ${REQUEST_SCOPE_ERROR}`)
   if (provider.scope !== Scope.TRANSIENT) throw new Error(`${provider.label} is not transient: Container.get gives its one instance.`)
@@ -446,9 +504,9 @@ export async function resolveByToken<T>(
   token: Token,
   supplied: ReadonlyMap<Token, unknown>,
   where = '',
-  providerMap?: ReadonlyMap<Token, ProviderNode>,
+  providerLookup?: ProviderLookup,
 ): Promise<T> {
-  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerMap)
+  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerLookup)
   return tokenValue<T>(made.value, token, made.label, where)
 }
 
@@ -460,8 +518,8 @@ export async function resolveByClass<T>(
   token: ClassToken<T>,
   supplied: ReadonlyMap<Token, unknown>,
   where = '',
-  providerMap?: ReadonlyMap<Token, ProviderNode>,
+  providerLookup?: ProviderLookup,
 ): Promise<T> {
-  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerMap)
+  const made = await resolveRaw(providers, suppliable, existing, token, supplied, where, providerLookup)
   return classTokenValue(made.value, token, made.label, where)
 }

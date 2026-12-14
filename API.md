@@ -7,29 +7,39 @@
 - `Injectable(options?: InjectableOptions)` — Marks a class injectable (`{ scope?: ScopeValue }`). Supports legacy and Stage 3 class decorators.
 - `Inject(token)` / `Optional()` — Parameter decorators for constructor injection (property `@Inject()` is refused by design).
 - `describeClass(cls, description: ClassDescription)` — Static metadata seam (`params`, `provides`, `factory`, `hooks`) used by build-time rewrites and explicit wiring without `reflect-metadata`.
-- `Scope`: `{ DEFAULT: 0, TRANSIENT: 1, REQUEST: 2 }` (`Scope.REQUEST` is refused consistently across graph check and container creation).
+- `Scope`: `{ DEFAULT: 0, TRANSIENT: 1, REQUEST: 2 }` (`Scope.REQUEST` and `Scope.TRANSIENT` controllers are refused consistently across graph check and container creation).
 - `bind<T>(cls)` / `forwardRef(fn)` / `isClassToken(token)`.
 
-## Container & Lifecycle (`@hyperts/di`)
+### Supported Provider Forms
+- Plain class: `MyService`
+- Explicit class binding: `{ provide: TOKEN, useClass: MyImpl, scope?: ScopeValue }` (or `bind<MyInterface>(MyImpl)` rewritten at build time to `bindId`)
+- Value provider: `{ provide: TOKEN, useValue: value, scope?: ScopeValue }`
+- Factory provider: `{ provide: TOKEN, useFactory: (...args) => valueOrPromise, inject?: readonly (Token | { token: Token, optional: boolean })[], scope?: ScopeValue }`
+- Alias provider: `{ provide: TOKEN, useExisting: TargetToken, scope?: ScopeValue }` (inherits target scope when `scope` is omitted)
+- Dynamic modules: `{ module: MyModule, global?: boolean, imports?, providers?, controllers?, exports?, lazyModules? }` (re-exportable by dynamic module record or by module class `MyModule`)
+
+## Container, Lazy Loading & Lifecycle (`@hyperts/di`)
 
 - `start(root, options?: StartOptions): Promise<Container>`
   - `StartOptions`: `{ loads?: LazyPort, supplied?: readonly Token[], lazyChecked?: boolean, signal?: AbortSignalLike }`
   - `AbortSignalLike`: `{ readonly aborted: boolean, readonly reason?: unknown, throwIfAborted(): void }` (satisfied structurally by Web, Node.js, Workers, Deno, Bun, and HyperTS `AbortSignal` with zero ambient type dependencies).
-- `checkStart(root, options?): Promise<void>` — Validates the root graph and all declared lazy modules without constructing providers or running hooks.
-- `checkModuleGraph(root, options?): ModuleGraph` — Validates the entire module graph before any constructor runs, throwing `ModuleGraphError` listing every problem.
+- `checkStart(root, options?: Pick<StartOptions, 'supplied' | 'signal'>): Promise<void>` — Validates the root graph and all declared lazy modules without constructing providers or running hooks.
+- `checkModuleGraph(root): ModuleGraph` — Validates the module graph synchronously before any constructor runs, throwing `ModuleGraphError` listing every problem.
 - `Container`:
   - `graph: ModuleGraph`
   - `get<T>(token: Token): T` — O(1) singleton lookup via prebuilt dense `SlotTable`.
   - `getClass<T>(token: ClassToken<T>): T` — O(1) class-token lookup narrowed via `instanceof` without casts.
-  - `resolve<T>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>` — Instantiates a transient provider.
+  - `resolve<T>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>` — Instantiates a transient provider via O(1) `ProviderLookup` (caller-owned: neither `onModuleInit` nor container shutdown hooks run on transiently resolved instances).
   - `resolveClass<T>(token: ClassToken<T>, supplied?: ReadonlyMap<Token, unknown>): Promise<T>` — Instantiates a transient class provider narrowed via `instanceof` without casts.
   - `load(source: LazyModuleSource): Promise<ModuleRef>` — Loads a declared lazy module on demand.
-  - `close(signal?: string, stop?: () => unknown): Promise<void>` — Runs reverse-order shutdown hooks.
+  - `close(signal?: string, stop?: () => unknown): Promise<void>` — Runs reverse-order shutdown hooks; concurrent in-flight calls coalesce.
   - `[Symbol.asyncDispose](): Promise<void>` — Delegates to `close()`.
+- `LazyModuleLoader` (injectable global provider):
+  - `load(source: LazyModuleSource): Promise<ModuleRef>` — Loads a lazy module listed in `lazyModules`.
 - `ModuleRef` (returned by `Container.load` / `LazyModuleLoader.load`):
-  - `get<T>(token: Token, options?: { readonly strict?: boolean }): T`
+  - `get<T>(token: Token, options?: { readonly strict?: boolean }): T` — O(1) lookup via prebuilt `SlotTable` (includes lazy module controllers).
   - `getClass<T>(token: ClassToken<T>, options?: { readonly strict?: boolean }): T`
-  - `resolve<T>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>`
+  - `resolve<T>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>` — O(1) lookup via prebuilt `ProviderLookup`.
   - `resolveClass<T>(token: ClassToken<T>, supplied?: ReadonlyMap<Token, unknown>): Promise<T>`
 
 ```ts
@@ -45,9 +55,10 @@ const lazyModel = await lazyRef.resolveClass(LazyTaskModel, new Map([[RouteProps
   - `OnModuleDestroy` (`onModuleDestroy()`)
   - `BeforeApplicationShutdown` (`beforeApplicationShutdown(signal?: string)`)
   - `OnApplicationShutdown` (`onApplicationShutdown(signal?: string)`)
-- Errors: `ModuleGraphError`, `StartError`, `LazyCallerGone`.
+- Errors & Lazy Channel Types: `ModuleGraphError`, `StartError`, `LazyCallerGone`, `LazyPort`, `LazyLoadRequest`, `LazyLoadReply`, `LazyLoadSender`, `LazyLoadReceiver`.
 
 ## Build & Host Bridge Internals (`@hyperts/di/internal`)
 
 - Build-time rewrite helpers emitted by `@exprtlabs/golem-di`, `@hyperts/compiler`, and `@hyperts/ui`: `bindId`, `diArg`, `typeIdFor`.
-- Host multi-realm bridge helpers (`takeTables`, `portAttach`, `serveLoads`, `lookupNodesOf`, `sharedTokens`, `rebindPlan`, `cleanUpFailedStart`, `keyOfTypeId`, `tokenName`): used by private host bridges (such as `@hyperts/di-realms`) without pulling thread primitives into universal `@hyperts/di`.
+- Read-only metadata & host-bridge helpers: `moduleMetadataOf`, `isGlobalModule`, `keyOfTypeId`, `tokenName`, `buildProviderLookup`, `lookupNodesOf`, `sharedTokens`, `takeTables`, `portAttach`, `serveLoads`, `rebindPlan`, `cleanUpFailedStart`.
+- Exported bridge types: `Created`, `Instance`, `ProviderLookup`, `HookKind`, `FinishedLoad`, `KeepLoad`, `LazyEntries`, `LazyScope`, `LoadRefusal`, `ShutdownPlan`, `ModuleOrder`, `HookInvoke`, `Taken`.

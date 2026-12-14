@@ -1,5 +1,5 @@
-// The stand-in's deepEqual and throws against `node:assert/strict`, case by case: a fake of Node's assert must pass and fail where Node does (T-3: a deepEqual that passed unequal Errors, Maps, Sets and Dates hid failures).
-// Node only: `node --test native/standin.test.ts` in packages/di. The native build maps `node:assert/strict` to the stand-in, so this file is not in tsconfig.native.json.
+// The stand-in's deepEqual and throws against `node:assert/strict`, case by case: a fake of Node's assert must pass and fail where Node does.
+// Node only: `node --test native/standin.test.ts`. The native build maps `node:assert/strict` to the stand-in, so this file is not in tsconfig.native.json.
 // A symbol key cannot be a row: the core refuses `type:symbol:property-key` where a native program makes one.
 import nodeAssert from 'node:assert/strict'
 import { test } from 'node:test'
