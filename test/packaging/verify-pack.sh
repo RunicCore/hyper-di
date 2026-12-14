@@ -111,17 +111,20 @@ if (dtsFiles.length === 0 || jsFiles.length === 0 || tsFiles.length === 0) {
   throw new Error("Missing .js, .d.ts, or src/*.ts files in unpacked tarball")
 }
 
+const hostJargon = /\brealms?\b/i
+const hostTerms = /\b(RequestLocal|shareContainer|lazyPort)\b|HyperTS UI/
+
 for (const f of dtsFiles) {
   const text = readFileSync(f, "utf8")
   for (const lit of scanStringLiterals(text)) {
     if ((lit.startsWith("./") || lit.startsWith("../")) && lit.endsWith(".ts") && !lit.endsWith(".d.ts")) {
       throw new Error(`Relative .ts specifier found in ${f}: ${lit}`)
     }
-    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads")) {
+    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads") || lit.startsWith("#")) {
       throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
     }
   }
-  if (/\brealms?\b/i.test(text) || /\b(RequestLocal|shareContainer|lazyPort)\b|HyperTS UI/.test(text)) {
+  if (hostJargon.test(text) || hostTerms.test(text)) {
     throw new Error(`Host-specific coupling leaked into public declaration ${f}`)
   }
 }
@@ -131,16 +134,33 @@ if (/\b(LazyPort|LazyCallerGone|LazyLoadSender|LazyLoadReceiver|startWithHostPor
   throw new Error("Host-bridge symbols leaked into public dist/index.d.ts")
 }
 
+const startDts = readFileSync(join(process.argv[1], "start.d.ts"), "utf8")
+if (/\bconstructor\(parts:/.test(startDts)) {
+  throw new Error("Internal Container constructor leaked into dist/start.d.ts")
+}
+const lazyDts = readFileSync(join(process.argv[1], "lazy.d.ts"), "utf8")
+if (/\bconstructor\(route:/.test(lazyDts)) {
+  throw new Error("Internal LazyModuleLoader constructor leaked into dist/lazy.d.ts")
+}
+
 for (const f of [...jsFiles, ...tsFiles]) {
-  for (const lit of scanStringLiterals(readFileSync(f, "utf8"))) {
-    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads")) {
+  const text = readFileSync(f, "utf8")
+  for (const lit of scanStringLiterals(text)) {
+    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads") || lit.startsWith("#")) {
       throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
     }
   }
 }
 
-console.log(`Checked ${dtsFiles.length} .d.ts, ${jsFiles.length} .js, and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 node:, 0 @hyperts/threads`)
-' "$PKG_DIR/dist" "$PKG_DIR/src"
+for (const f of [...jsFiles, join(process.argv[3], "README.md"), join(process.argv[3], "API.md")]) {
+  const text = readFileSync(f, "utf8")
+  if (hostJargon.test(text) || hostTerms.test(text)) {
+    throw new Error(`Host-specific coupling leaked into ${f}`)
+  }
+}
+
+console.log(`Checked ${dtsFiles.length} .d.ts, ${jsFiles.length} .js, and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 node:, 0 @hyperts/threads, 0 # imports`)
+' "$PKG_DIR/dist" "$PKG_DIR/src" "$PKG_DIR"
 
 # (b) Verify required package docs & license are packed and private realms/lazy-port are absent
 test -f "$PKG_DIR/LICENSE"

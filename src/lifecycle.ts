@@ -7,7 +7,7 @@
 // The shutdown hooks (planned by `runStartHooks`, run by `runShutdown`) use the same groups in the reverse order of the modules: the shallowest module first, a global module last,
 // the transient group of the outside askers first. All onModuleDestroy run, then all beforeApplicationShutdown, then all onApplicationShutdown, as `close()` of NestJS does.
 import { offersOf, Scope } from './declarations.ts'
-import type { TypeId } from './declarations.ts'
+import type { AbortSignalLike } from './declarations.ts'
 import { StartError } from './create.ts'
 import type { Created, ShutdownFailure } from './create.ts'
 import { modulePath } from './graph.ts'
@@ -166,7 +166,7 @@ export async function runStartHooks(
   hookModules: readonly ModuleNode[],
   created: Created,
   lazy?: LazyLoads,
-  signal?: { readonly aborted: boolean; readonly reason?: unknown; throwIfAborted(): void },
+  signal?: AbortSignalLike,
 ): Promise<ShutdownPlan> {
   try {
     signal?.throwIfAborted()

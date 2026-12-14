@@ -23,6 +23,32 @@
 //   own parameters whose ancestor takes parameters is a start error: the container cannot see whether its constructor passes them on.
 // `@Inject(TOKEN)` replaces the token of one parameter, `@Optional()` marks one parameter as optional.
 
+/** Structural subset of the standard `AbortSignal` (Web, Node.js, Workers, Deno, Bun, and native runtimes) so `@hyperts/di` needs neither `@types/node` nor `lib.dom`. */
+export interface AbortSignalLike {
+  readonly aborted: boolean
+  readonly reason?: unknown
+  throwIfAborted(): void
+}
+
+/** Fail-safe formatter for arbitrary `unknown` values (never throws on null-prototype objects or throwing `toString`). */
+export function formatUnknown(value: unknown): string {
+  if (value instanceof Error) return `${value.name}: ${value.message}`
+  if (value === null) return 'null'
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint' || typeof value === 'symbol' || typeof value === 'undefined') return String(value)
+  if (typeof value === 'function') return value.name === '' ? '<anonymous function>' : `[Function: ${value.name}]`
+  try {
+    return String(value)
+  } catch {
+    return '<object>'
+  }
+}
+
+/** Exhaustiveness guard for tagged unions. */
+export function assertNever(value: never): never {
+  throw new Error(`unhandled case: ${formatUnknown(value)}`)
+}
+
 /** The identity of one type: two reads of one type give one object, and `===` tells. */
 export interface TypeId {
   readonly name: string
@@ -38,6 +64,7 @@ function formatTypeIdName(key: string): string {
   let segmentStart = 0
   let colonInSegment = -1
   let braceDepth = 0
+  let parenDepth = 0
   for (let i = 0; i <= key.length; i++) {
     const ch = i < key.length ? key.charCodeAt(i) : -1
     if (ch === 123) {
@@ -50,12 +77,22 @@ function formatTypeIdName(key: string): string {
       braceDepth -= 1
       continue
     }
-    if (ch === 58 && braceDepth === 0 && colonInSegment === -1) {
-      // ':' at brace depth 0 — strip `<file-path>:` prefix while preserving structural `{a:number}` colons
+    if (ch === 40) {
+      // '('
+      parenDepth += 1
+      continue
+    }
+    if (ch === 41 && parenDepth > 0) {
+      // ')'
+      parenDepth -= 1
+      continue
+    }
+    if (ch === 58 && braceDepth === 0 && parenDepth === 0) {
+      // ':' at brace/paren depth 0 — strip up to the last top-level ':' (handles Windows C:/... and virtual:...) while preserving structural `{a:number}` and function `(x:string)=>void` colons
       colonInSegment = i
       continue
     }
-    if (braceDepth === 0 && (ch === 60 || ch === 62 || ch === 44 || ch === -1)) {
+    if (braceDepth === 0 && parenDepth === 0 && (ch === 60 || ch === 62 || ch === 44 || ch === -1)) {
       // '<', '>', ',', or EOF
       const from = colonInSegment >= 0 ? colonInSegment + 1 : segmentStart
       parts.push(key.slice(from, i))
@@ -259,6 +296,7 @@ function needConstructorParameter(call: string, target: unknown, key: unknown, i
 
 /** Records the metadata of a module class. Supports both legacy and TC39 Stage 3 class decorators. */
 export function Module(metadata: ModuleMetadata): (target: Function, context?: unknown) => void {
+  if (typeof metadata !== 'object' || metadata === null) throw new TypeError('Module() takes a metadata object')
   for (const field of ['imports', 'providers', 'controllers', 'exports', 'lazyModules'] as const) {
     if (metadata[field] !== undefined && !Array.isArray(metadata[field])) throw new TypeError(`Module({ ${field} }) takes an array`)
   }
@@ -278,9 +316,10 @@ export function Global(): (target: Function, context?: unknown) => void {
 
 /** Marks a class as injectable with an optional scope. Supports both legacy and TC39 Stage 3 class decorators. */
 export function Injectable(options: InjectableOptions = {}): (target: Function, context?: unknown) => void {
+  if (typeof options !== 'object' || options === null) throw new TypeError('Injectable() takes an options object')
   const scope = options.scope
   if (scope !== undefined && scope !== Scope.DEFAULT && scope !== Scope.TRANSIENT && scope !== Scope.REQUEST) {
-    throw new TypeError(`Injectable({ scope }) takes a Scope value, got ${String(scope)}`)
+    throw new TypeError(`Injectable({ scope }) takes a Scope value, got ${formatUnknown(scope)}`)
   }
   return (target, context) => {
     const cls = needClass('Injectable()', target, context)
@@ -290,7 +329,7 @@ export function Injectable(options: InjectableOptions = {}): (target: Function, 
 
 /** Replaces the token of one constructor parameter. */
 export function Inject(token: Token | ForwardRef): (target: object, key: string | symbol | undefined, index: number) => void {
-  if (!isToken(token) && !isForwardRef(token)) throw new TypeError(`Inject() takes a class, a TypeId, a string or a symbol, got ${String(token)}`)
+  if (!isToken(token) && !isForwardRef(token)) throw new TypeError(`Inject() takes a class, a TypeId, a string or a symbol, got ${formatUnknown(token)}`)
   return (target, key, index) => {
     const place = needConstructorParameter('Inject()', target, key, index)
     dataOf(place.cls).injects.set(place.index, token)
@@ -308,6 +347,19 @@ export function Optional(): (target: object, key: string | symbol | undefined, i
 /** The seam: writes the parameter tokens and the provided types of one class (see the head of this file). */
 export function describeClass(cls: Function, description: ClassDescription): void {
   needClass('describeClass()', cls)
+  if (typeof description !== 'object' || description === null) throw new TypeError('describeClass() takes a description object')
+  if (description.params !== undefined && (!Array.isArray(description.params) || !description.params.every((p) => p === undefined || isToken(p) || isForwardRef(p)))) {
+    throw new TypeError('describeClass({ params }) takes an array of tokens, forwardRefs, or undefined')
+  }
+  if (description.provides !== undefined && (!Array.isArray(description.provides) || !description.provides.every(isToken))) {
+    throw new TypeError('describeClass({ provides }) takes an array of tokens')
+  }
+  if (description.hooks !== undefined && (!Array.isArray(description.hooks) || !description.hooks.every((h) => typeof h === 'string'))) {
+    throw new TypeError('describeClass({ hooks }) takes an array of hook method names')
+  }
+  if (description.factory !== undefined && typeof description.factory !== 'function') {
+    throw new TypeError('describeClass({ factory }) takes a function')
+  }
   const data = dataOf(cls)
   if (data.description !== undefined) throw new TypeError(`describeClass() was called twice for ${tokenName(cls)}`)
   data.description = { params: description.params, provides: description.provides ?? [], factory: description.factory, hooks: description.hooks }

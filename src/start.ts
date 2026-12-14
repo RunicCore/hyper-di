@@ -4,18 +4,21 @@
 // modules by distance, in each the module class, the providers in list order and the controllers, each provider after what it asks for. Hooks are `runStartHooks`
 // (see lifecycle.ts). When creation or a start hook fails, the shutdown hooks of what had been made run before the start rejects (`cleanUpFailedStart`).
 // `close` runs the shutdown hooks of the container.
-import type { ClassToken, LazyModuleSource, Token } from './declarations.ts'
+import { assertNever } from './declarations.ts'
+import type { AbortSignalLike, ClassToken, LazyModuleSource, Token } from './declarations.ts'
 import { buildProviderLookup, buildSlotTable, createProviders, getFromSlotTable, getFromSlotTableClass, lookupNodesOf, providerFor, releaseProviderEntries, resolveByClass, resolveByToken, sharedTokens } from './create.ts'
 import type { Created, Instance, ProviderLookup, SlotTable } from './create.ts'
 import { ModuleGraphError, inspectModuleGraph } from './graph.ts'
 import type { ModuleGraph } from './graph.ts'
-import { LazyModuleLoader, inspectLazyModules, lazyCoreModule, lazyEntriesOnDemand, portAttach } from './lazy.ts'
-import type { LazyPort, LazyScope, LoadRefusal, ModuleRef, Readiness } from './lazy.ts'
+import { LazyModuleLoader, createRootLoader, inspectLazyModules, lazyCoreModule, lazyEntriesOnDemand, portAttach } from './lazy.ts'
+import type { LazyEntries, LazyPort, LazyScope, LoadRefusal, ModuleRef, Readiness } from './lazy.ts'
 import { cleanUpFailedStart, rebindPlan, restorePlan, runShutdown, runStartHooks } from './lifecycle.ts'
 import type { HookKind } from './hooks.ts'
 import type { ModuleNode, ProviderNode } from './graph.ts'
 import type { ShutdownPlan } from './lifecycle.ts'
 import { nestModuleOrder } from './order.ts'
+
+export type { AbortSignalLike }
 
 const noStop = (): void => undefined
 
@@ -27,13 +30,15 @@ export type HookInvoke = (index: number, kind: HookKind, signal: string | undefi
 
 /**
  * The container's tables, a closed state. `local`: the instances that `start` made. `shared`: frozen/shared copies adopted via `takeTables` (`@hyperts/di/internal`)
- * and the rebound shutdown plan that calls them. State transitions only when `Taken.adopt` succeeds, so a failed freeze leaves `local` intact.
+ * and the rebound shutdown plan that calls them. `detached`: live instances were detached during `takeTables().detach()` until `restore()` or `adopt()` runs.
  */
 type Tables =
   | { readonly kind: 'local'; readonly created: Created; readonly slotTable: SlotTable; readonly shutdown: ShutdownPlan }
   | { readonly kind: 'shared'; readonly instances: Map<ProviderNode, unknown>; readonly slotTable: SlotTable; readonly shutdown: ShutdownPlan }
+  | { readonly kind: 'detached' }
 
 const resolveAfterShare = 'Container.resolve was called after the container was frozen/shared: a transient provider requires live container instances. Fix: call resolve before sharing the container.'
+const detachedError = 'Container instances are detached while takeTables() is in progress.'
 /** Returns a container value typed as `T` in a sync helper. */
 function instanceValue<T>(value: unknown): T {
   return value as T
@@ -88,17 +93,10 @@ export interface HostStartOptions extends StartOptions {
   readonly loads?: LazyPort | undefined
 }
 
-/** Structural subset of the standard `AbortSignal` (Web, Node.js, Workers, Deno, Bun, and native runtimes) so `@hyperts/di` needs neither `@types/node` nor `lib.dom`. */
-export interface AbortSignalLike {
-  readonly aborted: boolean
-  readonly reason?: unknown
-  throwIfAborted(): void
-}
-
 /** The graph check of a start, which also reads the lazy modules: the same text as the one that `start` throws. Nothing is created and no hook runs. */
 export async function checkStart(root: Parameters<typeof inspectModuleGraph>[0], options: Pick<StartOptions, 'supplied' | 'signal'> = {}): Promise<void> {
   options.signal?.throwIfAborted()
-  await inspectStart(root, new LazyModuleLoader({ kind: 'scope', scope: {}, bound: undefined }), options.supplied ?? [], { lazyChecked: false })
+  await inspectStart(root, createRootLoader({ kind: 'scope', scope: {} }), options.supplied ?? [], { lazyChecked: false })
   options.signal?.throwIfAborted()
 }
 
@@ -146,7 +144,7 @@ async function startInternal(root: Parameters<typeof inspectModuleGraph>[0], opt
   }
   const scope: LazyScope = {}
   const readiness: Readiness = { ready: false }
-  const loader = new LazyModuleLoader(loads === undefined ? { kind: 'scope', scope, bound: undefined } : { kind: 'channel', loads: loads.sender, bound: undefined }, readiness)
+  const loader = createRootLoader(loads === undefined ? { kind: 'scope', scope } : { kind: 'channel', loads: loads.sender }, readiness)
   const suppliedTokens = [...new Set(options.supplied ?? [])]
   const { core, inspected, lazy } = await inspectStart(root, loader, suppliedTokens, { lazyChecked: options.lazyChecked === true })
   options.signal?.throwIfAborted()
@@ -179,7 +177,6 @@ async function startInternal(root: Parameters<typeof inspectModuleGraph>[0], opt
   releaseProviderEntries(order.creation)
   lazy.releaseModules(order.creation)
   const loaded: ShutdownPlan[] = []
-  const rootProviders = order.creation.flatMap((node) => node.providers)
   const lookupNodes = lookupNodesOf(order.creation)
   const coreProviders = coreNode?.providers ?? []
   const loaderNode = coreProviders.find((provider) => provider.explicit === LazyModuleLoader)
@@ -199,12 +196,11 @@ async function startInternal(root: Parameters<typeof inspectModuleGraph>[0], opt
   }
   const shutdown = await runStartHooks(order.hooks, created, { loaded, stop: stopStart }, options.signal)
   const slotTable = buildSlotTable(lookupNodes, created.instances)
-  const rootProviderLookup = buildProviderLookup(rootProviders)
+  const rootProviderLookup = buildProviderLookup(lookupNodes)
 
-  return new Container(
+  return new StartedContainer(
     {
       graph,
-      rootProviders,
       rootProviderLookup,
       lookupNodes,
       suppliedNodes,
@@ -221,12 +217,11 @@ async function startInternal(root: Parameters<typeof inspectModuleGraph>[0], opt
   )
 }
 
-/** What a started container needs besides its tables: the graph, the root providers and what a load or a close touches. */
+/** What a started container needs besides its tables: the graph, the lookup nodes and what a load or a close touches. */
 interface Parts {
   readonly graph: ModuleGraph
-  readonly rootProviders: readonly ProviderNode[]
   readonly rootProviderLookup: ProviderLookup
-  /** What `get` looks in: the root providers and the controllers, as `app.get` of NestJS finds a controller. The share reads it too, so the view gives a controller as `get` does. `rootProviders` stays for `resolve`, the supplied tokens and the loader. */
+  /** What `get` and `resolve` look in: the root providers and the controllers, as `app.get` of NestJS finds a controller. The share reads it too, so the view gives a controller as `get` does. */
   readonly lookupNodes: readonly ProviderNode[]
   readonly suppliedNodes: ReadonlyMap<Token, ProviderNode>
   readonly loaderNode: ProviderNode | undefined
@@ -234,70 +229,130 @@ interface Parts {
   readonly loaded: readonly ShutdownPlan[]
   readonly refuseLoads: (kind: LoadRefusal['kind']) => Promise<void>
   readonly root: string
-  readonly lazy: { readonly entries: ReadonlyMap<unknown, { readonly loading: unknown }> }
+  readonly lazy: LazyEntries
   readonly scope: LazyScope
   readonly ready: NonNullable<LazyScope['ready']>
 }
 
-/** The container that `start` gives. A class, so that its generic methods (`get<T>`, `resolve<T>`) dispatch directly without interface boxing and `[Symbol.asyncDispose]` works natively. */
-export class Container {
-  readonly graph: ModuleGraph
+/** The container that `start` gives. An abstract class so its generic methods (`get<T>`, `resolve<T>`) dispatch directly without interface boxing, `[Symbol.asyncDispose]` works natively, and callers cannot construct it directly. */
+export abstract class Container {
+  abstract readonly graph: ModuleGraph
+
+  protected constructor() {}
+
+  abstract get<T = unknown>(token: Token): T
+  abstract getClass<T>(token: ClassToken<T>): T
+  abstract resolve<T = unknown>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>
+  abstract resolveClass<T>(token: ClassToken<T>, supplied?: ReadonlyMap<Token, unknown>): Promise<T>
+  abstract load(source: LazyModuleSource): Promise<ModuleRef>
+  abstract close(signal?: string, stop?: () => unknown): Promise<void>
+  abstract [Symbol.asyncDispose](): Promise<void>
+}
+
+class StartedContainer extends Container {
+  override readonly graph: ModuleGraph
   readonly #parts: Parts
   /** What the container reads and closes with: its own made instances until a share (`takeTables`) succeeds, then the copies. */
   #tables: Tables
   /** In-flight close promise so concurrent `close()` calls coalesce instead of racing hooks. */
   #closing: Promise<void> | undefined
 
-  /** @internal Constructed by `start()`. */
   constructor(parts: Parts, tables: Tables) {
+    super()
     this.graph = parts.graph
     this.#parts = parts
     this.#tables = tables
     takeHandlers.set(this, () => this.#take())
   }
 
-  get<T = unknown>(token: Token): T {
-    return getFromSlotTable<T>(this.#tables.slotTable, token)
-  }
-
-  getClass<T>(token: ClassToken<T>): T {
-    return getFromSlotTableClass(this.#tables.slotTable, token)
-  }
-
-  async resolve<T = unknown>(token: Token, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+  override get<T = unknown>(token: Token): T {
     const tables = this.#tables
-    if (tables.kind === 'shared') throw new TypeError(resolveAfterShare)
-    return resolveByToken<T>(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
+    switch (tables.kind) {
+      case 'local':
+      case 'shared':
+        return getFromSlotTable<T>(tables.slotTable, token)
+      case 'detached':
+        throw new TypeError(detachedError)
+      default:
+        return assertNever(tables)
+    }
   }
 
-  async resolveClass<T>(token: ClassToken<T>, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+  override getClass<T>(token: ClassToken<T>): T {
     const tables = this.#tables
-    if (tables.kind === 'shared') throw new TypeError(resolveAfterShare)
-    return resolveByClass(this.#parts.rootProviders, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
+    switch (tables.kind) {
+      case 'local':
+      case 'shared':
+        return getFromSlotTableClass(tables.slotTable, token)
+      case 'detached':
+        throw new TypeError(detachedError)
+      default:
+        return assertNever(tables)
+    }
   }
 
-  load(source: LazyModuleSource): Promise<ModuleRef> {
+  override async resolve<T = unknown>(token: Token, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+    const tables = this.#tables
+    switch (tables.kind) {
+      case 'local':
+        return resolveByToken<T>(this.#parts.lookupNodes, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
+      case 'shared':
+        throw new TypeError(resolveAfterShare)
+      case 'detached':
+        throw new TypeError(detachedError)
+      default:
+        return assertNever(tables)
+    }
+  }
+
+  override async resolveClass<T>(token: ClassToken<T>, supplied: ReadonlyMap<Token, unknown> = new Map()): Promise<T> {
+    const tables = this.#tables
+    switch (tables.kind) {
+      case 'local':
+        return resolveByClass(this.#parts.lookupNodes, this.#parts.suppliedNodes, tables.created.instances, token, supplied, '', this.#parts.rootProviderLookup)
+      case 'shared':
+        throw new TypeError(resolveAfterShare)
+      case 'detached':
+        throw new TypeError(detachedError)
+      default:
+        return assertNever(tables)
+    }
+  }
+
+  override load(source: LazyModuleSource): Promise<ModuleRef> {
     return this.#parts.loader.load(source)
   }
 
   // The lazy loads close first, the newest first: a lazy provider can ask for a root provider, never the other way round.
-  close(signal?: string, stop: () => unknown = noStop): Promise<void> {
+  override close(signal?: string, stop: () => unknown = noStop): Promise<void> {
     if (this.#closing !== undefined) return this.#closing
+    if (this.#tables.kind === 'detached') return Promise.reject(new TypeError(detachedError))
+    let settled = false
     const run = (async (): Promise<void> => {
       try {
         await this.#parts.refuseLoads('closed')
         const tables = this.#tables
-        await runShutdown([...this.#parts.loaded].reverse().concat([tables.shutdown]), signal, stop)
+        switch (tables.kind) {
+          case 'local':
+          case 'shared':
+            await runShutdown([...this.#parts.loaded].reverse().concat([tables.shutdown]), signal, stop)
+            break
+          case 'detached':
+            throw new TypeError(detachedError)
+          default:
+            assertNever(tables)
+        }
       } finally {
-        this.#parts.scope.endPort?.()
+        settled = true
+        if (this.#tables.kind !== 'detached') this.#parts.scope.endPort?.()
         this.#closing = undefined
       }
     })()
-    this.#closing = run
+    if (!settled) this.#closing = run
     return run
   }
 
-  [Symbol.asyncDispose](): Promise<void> {
+  override [Symbol.asyncDispose](): Promise<void> {
     return this.close()
   }
 
@@ -305,8 +360,17 @@ export class Container {
   #take(): Taken {
     const parts = this.#parts
     const local = this.#tables
-    if (local.kind !== 'local') throw new TypeError('takeTables was given a container that is shared already.')
-    if ([...parts.lazy.entries.values()].some((entry) => entry.loading !== undefined)) {
+    switch (local.kind) {
+      case 'shared':
+        throw new TypeError('takeTables was given a container that is shared already.')
+      case 'detached':
+        throw new TypeError(detachedError)
+      case 'local':
+        break
+      default:
+        return assertNever(local)
+    }
+    if (parts.lazy.hasInFlightEnter() || [...parts.lazy.entries.values()].some((entry) => entry.loading !== undefined)) {
       throw new TypeError(`takeTables: a lazy module of ${parts.root} is loaded already, and its instances were made before sharing. Fix: share before the first lazy load, or load none.`)
     }
     const { lookupNodes, loaderNode } = parts
@@ -364,7 +428,8 @@ export class Container {
         if (loaderNode !== undefined) created.instances.set(loaderNode, parts.loader)
         created.transientInstances.clear()
         created.moduleInstances.clear()
-        this.#tables = { kind: 'local', created, slotTable: buildSlotTable(lookupNodes, created.instances), shutdown }
+        this.#tables = { kind: 'detached' }
+        if (parts.scope.refused === undefined) parts.scope.refused = { kind: 'detached', root: parts.root }
         return detached
       },
       restore: (restored) => {
@@ -387,6 +452,7 @@ export class Container {
           return idx === undefined ? undefined : restored.get(idx)
         })
         this.#tables = { kind: 'local', created, slotTable: buildSlotTable(lookupNodes, created.instances), shutdown: liveShutdown }
+        if (parts.scope.refused?.kind === 'detached') parts.scope.refused = undefined
       },
       adopt: (frozen, run) => {
         if (state !== 'detached') {
@@ -401,12 +467,16 @@ export class Container {
         this.#tables = { kind: 'shared', instances, slotTable: sharedSlotTable, shutdown }
         // The scope held the originals (`ready`): an attached host port keeps loading on the copies, and any other container refuses later loads by name.
         const sharePort = parts.scope.sharePort
-        if (sharePort !== undefined) sharePort(instances, parts.ready)
-        else {
-          parts.scope.refused ??= { kind: 'shared', root: parts.root }
+        if (sharePort !== undefined) {
+          if (parts.scope.refused?.kind === 'detached') parts.scope.refused = undefined
+          sharePort(instances, parts.ready)
+        } else {
+          if (parts.scope.refused === undefined || parts.scope.refused.kind === 'detached') {
+            parts.scope.refused = { kind: 'shared', root: parts.root }
+          }
           parts.scope.ready = undefined
         }
-      }
+      },
     }
   }
 }

@@ -15,20 +15,10 @@
 //
 // `existing` holds the instances that were made before (the root graph, for a lazy module): an ask for one of them gets that object and makes no
 // second one, and `instances` of the result holds only the providers that this call made.
-import { factoryOf, genericBaseOf, REQUEST_SCOPE_FIX, Scope, tokenName } from './declarations.ts'
-import type { ClassToken, Token } from './declarations.ts'
+import { assertNever, factoryOf, formatUnknown, genericBaseOf, REQUEST_SCOPE_FIX, Scope, tokenName } from './declarations.ts'
+import type { AbortSignalLike, ClassToken, Token } from './declarations.ts'
 import { modulePath } from './graph.ts'
 import type { ModuleNode, ProviderNode } from './graph.ts'
-
-interface SignalLike {
-  readonly aborted: boolean
-  readonly reason?: unknown
-  throwIfAborted(): void
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Unhandled provider kind: ${String(value)}`)
-}
 
 /** A hook that failed while a failed start cleaned up: `path` goes from the root module to the hook, `cause` is what it threw. */
 export interface ShutdownFailure {
@@ -226,7 +216,6 @@ interface Box {
 type Slot = Box | Promise<Box>
 const isBox = (slot: Slot): slot is Box => !(slot instanceof Promise)
 
-const describeThrown = (thrown: unknown): string => (thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : String(thrown))
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === 'object' || typeof value === 'function') && value !== null && 'then' in value && typeof value.then === 'function'
 
@@ -255,7 +244,12 @@ export function releaseModuleEntries(modules: readonly ModuleNode[]): void {
  * One run of making providers: the schedule state (slots, the first failure, the slots still pending). `existing` holds made instances. `supplied` holds the value that the
  * caller gives for a provider: an ask for it gets that value, also when it is transient, and nothing makes it.
  */
-function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: ReadonlyMap<ProviderNode, unknown>, signal?: SignalLike) {
+function newCreation(
+  existing: ReadonlyMap<ProviderNode, unknown>,
+  supplied: ReadonlyMap<ProviderNode, unknown>,
+  signal?: AbortSignalLike,
+  suppliableNodes: ReadonlySet<ProviderNode> = new Set(),
+) {
   let failure: StartError | undefined
   let stopped = false
   const checkSignal = (): void => {
@@ -271,7 +265,7 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
     stopped = true
     const step = path[path.length - 1] ?? 'step'
     const owner = path[path.length - 2] ?? 'provider'
-    failure ??= new StartError(path, `${step} of ${owner} threw: ${describeThrown(cause)}`, { cause })
+    failure ??= new StartError(path, `${step} of ${owner} threw: ${formatUnknown(cause)}`, { cause })
     throw failure
   }
   const attemptNow = (path: readonly string[], call: () => unknown): unknown => {
@@ -335,12 +329,17 @@ function newCreation(existing: ReadonlyMap<ProviderNode, unknown>, supplied: Rea
       return construct(provider, values)
     })
   }
-  const askOf = (asked: ProviderNode | null): Slot => {
+  const askOf = (asked: ProviderNode | null, optional: boolean): Slot => {
     if (asked === null) return { value: undefined }
     if (supplied.has(asked)) return { value: supplied.get(asked) }
+    if (suppliableNodes.has(asked)) {
+      if (optional) return { value: undefined }
+      throw new TypeError(`${asked.label} is in StartOptions.supplied, but no value was passed for it to resolve(). Fix: pass new Map([[${asked.label}, value]]) to resolve().`)
+    }
     return isTransient(asked) ? createTransient(asked) : ensure(asked)
   }
-  const asksOf = (provider: ProviderNode): Slot[] => provider.resolved.map(askOf)
+  const asksOf = (provider: ProviderNode): Slot[] =>
+    provider.resolved.map((asked, idx) => askOf(asked, provider.dependencies[idx]?.optional === true))
   const isTransient = (provider: ProviderNode): boolean => provider.scope === Scope.TRANSIENT
 
   /** Every slot that is still pending when it is made, also one whose asker then threw: a failed start handles each one's late rejection (see the end of the start). */
@@ -410,7 +409,7 @@ export async function createProviders(
   modules: readonly ModuleNode[],
   existing: ReadonlyMap<ProviderNode, unknown> = new Map(),
   onFailure?: (made: Created, error: unknown) => Promise<void>,
-  signal?: SignalLike,
+  signal?: AbortSignalLike,
 ): Promise<Created> {
   const { created, attemptNow, ensure, quiet, release, checkSignal, settle } = newCreation(existing, new Map(), signal)
   try {
@@ -427,6 +426,7 @@ export async function createProviders(
       for (const controller of node.controllers) {
         checkSignal()
         if (controller.scope === Scope.REQUEST) throw new Error(`${controller.label} has ${REQUEST_SCOPE_ERROR}`)
+        if (controller.scope === Scope.TRANSIENT) throw new Error(`${controller.label} is a controller with Scope.TRANSIENT, which is not supported. Fix: give the controller the default scope.`)
         ensure(controller)
       }
     }
@@ -481,7 +481,7 @@ async function resolveRaw(
     if (node === undefined) throw new Error(`${tokenName(suppliedToken)} is not in the supplied tokens of start(), so resolve cannot give it a value.`)
     values.set(node, value)
   }
-  const creation = newCreation(existing, values)
+  const creation = newCreation(existing, values, undefined, new Set(suppliable.values()))
   try {
     const made = await creation.createTransient(provider)
     await creation.settle()

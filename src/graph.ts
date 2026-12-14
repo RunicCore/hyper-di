@@ -8,6 +8,7 @@
 // A `{ provide: TOKEN, useClass: Foo }` with a class or interface TOKEN must name a Foo that offers it (the same offers as above): a mismatch is a problem of the walk, with the other problems.
 import {
   constructorDependencies,
+  formatUnknown,
   genericBaseOf,
   hooksOf,
   isForwardRef,
@@ -136,8 +137,7 @@ export function checkModuleGraph(root: Function | DynamicModule): ModuleGraph {
 /** The walk of `checkModuleGraph`, which returns the problems instead of throwing them, so that the problems of lazy graphs can join them. */
 export function inspectModuleGraph(root: Function | DynamicModule, options: InspectOptions = {}): { readonly graph: ModuleGraph; readonly problems: GraphProblem[] } {
   if (typeof root !== 'function' && !isDynamicModule(root)) {
-    const got = root === null ? 'null' : typeof root === 'object' ? 'object' : String(root)
-    throw new TypeError(`Expected a module class or dynamic module record ({ module: Class }), got ${got}.`)
+    throw new TypeError(`Expected a module class or dynamic module record ({ module: Class }), got ${formatUnknown(root)}.`)
   }
   const known = options.known ?? []
   const knownModules = new Set(known)
@@ -164,6 +164,7 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
     }
   }
   const byRef = new Map<Function | DynamicModule, ModuleNode>(known.map((node) => [node.ref, node]))
+  const implicitNodes = new Set<ModuleNode>()
   const modules: ModuleNode[] = []
   const allProviders: MutableProviderNode[] = []
   const metadataOf = new Map<ModuleNode, ModuleMetadata>()
@@ -177,30 +178,48 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
     for (const c of node.controllers) if (typeof c.entry === 'function') seenControllerClasses.add(c.entry)
   }
 
-  function enter(ref: Function | DynamicModule, parent: ModuleNode | null, lazyRoot: boolean): ModuleNode {
+  function enter(ref: Function | DynamicModule, parent: ModuleNode | null, origin: 'root' | 'imported' | 'lazy-root'): ModuleNode {
     const cls = typeof ref === 'function' ? ref : ref.module
     const own = moduleMetadataOf(cls)
     const base = tokenName(cls)
-    const tags = [...(lazyRoot ? ['lazy'] : []), ...(typeof ref === 'function' ? [] : ['dynamic'])]
+    const tags = [...(origin === 'lazy-root' ? ['lazy'] : []), ...(typeof ref === 'function' ? [] : ['dynamic'])]
+    const name = tags.length === 0 ? base : `${base} (${tags.join(', ')})`
+    const nodePath = parent === null ? [name] : [...modulePath(parent), name]
+    const readDynamicList = <T>(
+      field: 'imports' | 'providers' | 'controllers' | 'exports' | 'lazyModules',
+      raw: readonly T[] | undefined,
+    ): readonly T[] => {
+      if (raw === undefined) return []
+      if (!Array.isArray(raw)) {
+        report('invalid', `${name} has a non-array ${field} field. Fix: pass an array to ${field}.`, nodePath)
+        return []
+      }
+      return raw
+    }
+    const dynamicExports = readDynamicList('exports', typeof ref === 'function' ? undefined : ref.exports)
+    const dynamicLazy = readDynamicList('lazyModules', typeof ref === 'function' ? undefined : ref.lazyModules)
+    const dynamicImports = readDynamicList('imports', typeof ref === 'function' ? undefined : ref.imports)
+    const dynamicProviders = readDynamicList('providers', typeof ref === 'function' ? undefined : ref.providers)
+    const dynamicControllers = readDynamicList('controllers', typeof ref === 'function' ? undefined : ref.controllers)
     const node: ModuleNode = {
       ref,
-      name: tags.length === 0 ? base : `${base} (${tags.join(', ')})`,
+      name,
       distance: parent === null ? 0 : parent.distance + 1,
       parent,
       global: isGlobalModule(cls) || (typeof ref !== 'function' && ref.global === true),
       imports: [],
       providers: [],
       controllers: [],
-      exportEntries: [...(own?.exports ?? []), ...(typeof ref === 'function' ? [] : (ref.exports ?? []))],
-      lazy: [...(own?.lazyModules ?? []), ...(typeof ref === 'function' ? [] : (ref.lazyModules ?? []))],
+      exportEntries: [...(own?.exports ?? []), ...dynamicExports],
+      lazy: [...(own?.lazyModules ?? []), ...dynamicLazy],
     }
     const metadata: ModuleMetadata =
       typeof ref === 'function'
         ? (own ?? {})
         : {
-            imports: [...(own?.imports ?? []), ...(ref.imports ?? [])],
-            providers: [...(own?.providers ?? []), ...(ref.providers ?? [])],
-            controllers: [...(own?.controllers ?? []), ...(ref.controllers ?? [])],
+            imports: [...(own?.imports ?? []), ...dynamicImports],
+            providers: [...(own?.providers ?? []), ...dynamicProviders],
+            controllers: [...(own?.controllers ?? []), ...dynamicControllers],
           }
     if (own === undefined && typeof ref === 'function') {
       report('invalid', `${base} is used as a module but has no Module() call.`, modulePath(node))
@@ -220,12 +239,13 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
     byRef.set(ref, node)
     metadataOf.set(node, metadata)
     modules.push(node)
-    for (const entry of metadata.providers ?? []) addProvider(node, entry, false)
-    for (const entry of metadata.controllers ?? []) addProvider(node, entry, true)
+    for (const entry of metadata.providers ?? []) addProvider(node, entry, 'provider')
+    for (const entry of metadata.controllers ?? []) addProvider(node, entry, 'controller')
     return node
   }
 
-  function addProvider(module: ModuleNode, entry: unknown, controller: boolean): void {
+  function addProvider(module: ModuleNode, entry: unknown, role: 'provider' | 'controller'): void {
+    const controller = role === 'controller'
     const at = modulePath(module)
     const list = controller ? module.controllers : module.providers
     const seenMap = controller ? moduleControllerEntries : moduleProviderEntries
@@ -307,7 +327,7 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
         if (isValidScope(rawScope)) {
           explicitScope = rawScope
         } else {
-          report('invalid', `${label} has an invalid scope ${String(rawScope)}. Fix: use Scope.DEFAULT or Scope.TRANSIENT.`, [...at, label])
+          report('invalid', `${label} has an invalid scope ${formatUnknown(rawScope)}. Fix: use Scope.DEFAULT or Scope.TRANSIENT.`, [...at, label])
         }
       }
       const useClass: unknown = 'useClass' in entry ? entry.useClass : undefined
@@ -349,17 +369,24 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
   }
 
   // 1. The modules, in order of distance from the root.
-  const rootNode = byRef.get(root) ?? enter(root, options.declarer ?? null, isLazy)
+  const rootNode = byRef.get(root) ?? enter(root, options.declarer ?? null, isLazy ? 'lazy-root' : 'root')
   for (let next = 0; next < modules.length; next++) {
     const node = modules[next]
     if (node === undefined) continue
-    for (const entry of [...(metadataOf.get(node)?.imports ?? []), ...(node === rootNode ? (options.implicit ?? []) : [])]) {
+    for (const entry of metadataOf.get(node)?.imports ?? []) {
       if (isForwardRef(entry)) {
         report('refused', `forwardRef is not supported (in the imports of ${node.name}). ${FORWARD_REF_FIX}`, modulePath(node))
       } else if (typeof entry === 'function' || isDynamicModule(entry)) {
-        node.imports.push(byRef.get(entry) ?? enter(entry, node, false))
+        node.imports.push(byRef.get(entry) ?? enter(entry, node, 'imported'))
       } else {
         report('invalid', `${node.name} imports something that is no module (a module class or a record with a module field).`, modulePath(node))
+      }
+    }
+    if (node === rootNode && options.implicit !== undefined) {
+      for (const entry of options.implicit) {
+        const implicitNode = byRef.get(entry) ?? enter(entry, node, 'imported')
+        implicitNodes.add(implicitNode)
+        node.imports.push(implicitNode)
       }
     }
   }
@@ -395,23 +422,32 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       if (importedByToken === undefined) {
         importedByToken = new Map()
         for (const imported of node.imports) {
+          if (implicitNodes.has(imported)) continue
           for (const provider of exportsOf(imported)) addToIndex(importedByToken, provider)
         }
       }
       return importedByToken
+    }
+    const exportToken = (token: Token): void => {
+      const own = getOwnByToken().get(token)
+      const found = own !== undefined && own.length > 0 ? own : (getImportedByToken().get(token) ?? [])
+      if (found.length === 0) {
+        say('invalid', `${node.name} exports ${tokenName(token)}, but no provider with that token is in ${node.name} or in a module that it imports.`, modulePath(node))
+      }
+      for (const provider of found) out.add(provider)
     }
     for (const entry of node.exportEntries) {
       if (isForwardRef(entry)) {
         say('refused', `forwardRef is not supported (in the exports of ${node.name}). ${FORWARD_REF_FIX}`, modulePath(node))
       } else if (isDynamicModule(entry)) {
         const mod = byRef.get(entry)
-        if (mod === undefined || !node.imports.includes(mod)) {
+        if (mod === undefined || implicitNodes.has(mod) || !node.imports.includes(mod)) {
           say('invalid', `${node.name} exports the module ${tokenName(entry.module)}, which it does not import.`, modulePath(node))
         } else {
           for (const provider of exportsOf(mod)) out.add(provider)
         }
       } else if (typeof entry === 'function') {
-        const matchingImports = node.imports.filter((imp) => imp.ref === entry || (isDynamicModule(imp.ref) && imp.ref.module === entry))
+        const matchingImports = node.imports.filter((imp) => !implicitNodes.has(imp) && (imp.ref === entry || (isDynamicModule(imp.ref) && imp.ref.module === entry)))
         if (matchingImports.length > 0) {
           for (const mod of matchingImports) {
             for (const provider of exportsOf(mod)) out.add(provider)
@@ -419,22 +455,11 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
         } else if (moduleMetadataOf(entry) !== undefined) {
           say('invalid', `${node.name} exports the module ${tokenName(entry)}, which it does not import.`, modulePath(node))
         } else {
-          const own = getOwnByToken().get(entry)
-          const found = own !== undefined && own.length > 0 ? own : (getImportedByToken().get(entry) ?? [])
-          if (found.length === 0) {
-            say('invalid', `${node.name} exports ${tokenName(entry)}, but no provider with that token is in ${node.name} or in a module that it imports.`, modulePath(node))
-          }
-          for (const provider of found) out.add(provider)
+          exportToken(entry)
         }
       } else if (isToken(entry) || isProviderRecord(entry)) {
         // A provider record exports the token that it provides, as NestJS does for a custom provider: `exports: [bind<Clock>(FixedClock)]`.
-        const token = isProviderRecord(entry) ? entry.provide : entry
-        const own = getOwnByToken().get(token)
-        const found = own !== undefined && own.length > 0 ? own : (getImportedByToken().get(token) ?? [])
-        if (found.length === 0) {
-          say('invalid', `${node.name} exports ${tokenName(token)}, but no provider with that token is in ${node.name} or in a module that it imports.`, modulePath(node))
-        }
-        for (const provider of found) out.add(provider)
+        exportToken(isProviderRecord(entry) ? entry.provide : entry)
       } else {
         say('invalid', `${node.name} exports something that is no token and no module.`, modulePath(node))
       }

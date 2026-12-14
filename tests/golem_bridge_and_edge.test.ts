@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  Inject,
   Injectable,
   LazyModuleLoader,
   Module,
@@ -10,6 +11,7 @@ import {
   OnModuleInit,
   Optional,
   Scope,
+  StartError,
   checkModuleGraph,
   checkStart,
   describeClass,
@@ -559,4 +561,190 @@ test('Container.get reports a clean error when given a non-token value from unty
   } finally {
     await container.close()
   }
+})
+
+test('DynamicModule with non-array providers or string exports reports invalid GraphProblem without crashing', () => {
+  class BadDyn {}
+  const dyn: DynamicModule = {
+    module: BadDyn,
+    providers: 123 as unknown as readonly Token[],
+    exports: 'API_KEY' as unknown as readonly Token[],
+  }
+  assert.throws(
+    () => checkModuleGraph(dyn),
+    (err: unknown) =>
+      err instanceof ModuleGraphError &&
+      err.problems.some((p) => p.kind === 'invalid' && /non-array providers/.test(p.message)) &&
+      err.problems.some((p) => p.kind === 'invalid' && /non-array exports/.test(p.message)),
+  )
+})
+
+test('describeClass, Module, and Injectable reject malformed runtime arguments with TypeError', () => {
+  class Dep {}
+  class Target {}
+  assert.throws(() => describeClass(Target, { params: Dep as unknown as readonly Token[] }), TypeError)
+  assert.throws(() => describeClass(Target, { hooks: 'onModuleDestroy' as unknown as readonly ('onModuleDestroy')[] }), TypeError)
+  assert.throws(() => Module(null as unknown as Record<string, never>), TypeError)
+  assert.throws(() => Injectable(null as unknown as Record<string, never>), TypeError)
+})
+
+test('Object.create(null) in scope, factory throw, StartOptions.supplied, and Inject formats safely without TypeError', async () => {
+  const nullProto = Object.create(null) as unknown
+  // 1. scope
+  class BadScopeMod {}
+  Module({ providers: [{ provide: 'X', useValue: 1, scope: nullProto as (typeof Scope)['DEFAULT'] }] })(BadScopeMod)
+  assert.throws(
+    () => checkModuleGraph(BadScopeMod),
+    (err: unknown) => err instanceof ModuleGraphError && err.problems.some((p) => p.kind === 'invalid' && /invalid scope/.test(p.message)),
+  )
+
+  // 2. thrown from factory
+  class ThrowNullProtoMod {}
+  Module({
+    providers: [
+      {
+        provide: 'BOOM',
+        useFactory: () => {
+          throw nullProto
+        },
+      },
+    ],
+  })(ThrowNullProtoMod)
+  await assert.rejects(
+    () => start(ThrowNullProtoMod),
+    (err: unknown) => err instanceof StartError && /<object>/.test(err.message),
+  )
+
+  // 3. StartOptions.supplied
+  class EmptyMod {}
+  Module({})(EmptyMod)
+  await assert.rejects(() => start(EmptyMod, { supplied: [nullProto as Token] }), TypeError)
+
+  // 4. Inject
+  assert.throws(() => Inject(nullProto as Token), TypeError)
+})
+
+test('takeTables detach window refuses container operations until restore, and in-flight lazyChecked enter blocks takeTables', async () => {
+  class Svc {
+    readonly v = 1
+  }
+  describeClass(Svc, {})
+  class Trans {}
+  Injectable({ scope: Scope.TRANSIENT })(Trans)
+  describeClass(Trans, {})
+  class LazyM {}
+  Module({})(LazyM)
+  let releaseLazy: (() => void) | undefined
+  const gate = new Promise<void>((resolve) => {
+    releaseLazy = resolve
+  })
+  const loadLazy = async () => {
+    await gate
+    return LazyM
+  }
+  class RootMod {}
+  Module({ providers: [Svc, Trans], lazyModules: [loadLazy] })(RootMod)
+
+  const container = await start(RootMod, { lazyChecked: true })
+  const taken = takeTables(container)
+  const live = taken.detach()
+
+  assert.throws(() => container.get(Svc), TypeError)
+  assert.throws(() => container.getClass(Svc), TypeError)
+  await assert.rejects(() => container.resolve(Trans), TypeError)
+  await assert.rejects(() => container.resolveClass(Trans), TypeError)
+  await assert.rejects(() => container.load(loadLazy), TypeError)
+  await assert.rejects(() => container.close(), TypeError)
+  assert.throws(() => takeTables(container), TypeError)
+
+  taken.restore(live)
+  assert.equal(container.getClass(Svc).v, 1)
+  assert.ok((await container.resolveClass(Trans)) instanceof Trans)
+
+  // In-flight on-demand enter() blocks takeTables()
+  const loading = container.load(loadLazy)
+  assert.throws(() => takeTables(container), TypeError)
+  releaseLazy?.()
+  await loading
+  await container.close()
+})
+
+test('root module cannot export implicit InternalCoreModule tokens (LazyModuleLoader or StartOptions.supplied)', async () => {
+  const REQ_CTX = Symbol('req-ctx')
+  class ExportLoaderMod {}
+  Module({ exports: [LazyModuleLoader] })(ExportLoaderMod)
+  await assert.rejects(() => checkStart(ExportLoaderMod), ModuleGraphError)
+  await assert.rejects(() => start(ExportLoaderMod), ModuleGraphError)
+
+  class ExportSuppliedMod {}
+  Module({ exports: [REQ_CTX] })(ExportSuppliedMod)
+  await assert.rejects(() => checkStart(ExportSuppliedMod, { supplied: [REQ_CTX] }), ModuleGraphError)
+  await assert.rejects(() => start(ExportSuppliedMod, { supplied: [REQ_CTX] }), ModuleGraphError)
+})
+
+test('omitting a StartOptions.supplied token in resolveClass throws a clear TypeError without leaking InternalCoreModule, and @Optional() resolves to undefined', async () => {
+  const REQ_CTX = Symbol('req-ctx')
+  class NeedsReq {
+    readonly ctx: string
+    constructor(ctx: string) {
+      this.ctx = ctx
+    }
+  }
+  Injectable({ scope: Scope.TRANSIENT })(NeedsReq)
+  describeClass(NeedsReq, { params: [REQ_CTX] })
+
+  class OptionalReq {
+    readonly ctx: string | undefined
+    constructor(ctx: string | undefined) {
+      this.ctx = ctx
+    }
+  }
+  Injectable({ scope: Scope.TRANSIENT })(OptionalReq)
+  describeClass(OptionalReq, { params: [REQ_CTX] })
+  Optional()(OptionalReq, undefined, 0)
+
+  class RootMod {}
+  Module({ providers: [NeedsReq, OptionalReq] })(RootMod)
+
+  const container = await start(RootMod, { supplied: [REQ_CTX] })
+  try {
+    await assert.rejects(
+      () => container.resolveClass(NeedsReq),
+      (err: unknown) =>
+        err instanceof TypeError &&
+        /StartOptions\.supplied/.test(err.message) &&
+        !/InternalCoreModule/.test(err.message),
+    )
+    const opt = await container.resolveClass(OptionalReq)
+    assert.equal(opt.ctx, undefined)
+  } finally {
+    await container.close()
+  }
+})
+
+test('container.resolve and lazyRef.resolve on controllers report is not transient', async () => {
+  class AppController {}
+  describeClass(AppController, {})
+  class LazyController {}
+  describeClass(LazyController, {})
+  class LazyMod {}
+  Module({ controllers: [LazyController] })(LazyMod)
+  const loadLazy = async () => LazyMod
+  class RootMod {}
+  Module({ controllers: [AppController], lazyModules: [loadLazy] })(RootMod)
+
+  const container = await start(RootMod)
+  try {
+    await assert.rejects(() => container.resolve(AppController), /is not transient/)
+    const lazyRef = await container.load(loadLazy)
+    await assert.rejects(() => lazyRef.resolve(LazyController), /is not transient/)
+  } finally {
+    await container.close()
+  }
+})
+
+test('typeIdFor strips Windows drive and virtual: prefixes while preserving structural type colons', () => {
+  assert.equal(typeIdFor('C:/src/clock.ts:IClock').name, 'IClock')
+  assert.equal(typeIdFor('virtual:di/clock.ts:IClock').name, 'IClock')
+  assert.equal(typeIdFor('src/fn.ts:Fn<(x:string)=>void>').name, 'Fn<(x:string)=>void>')
 })

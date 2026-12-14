@@ -49,7 +49,7 @@
 // - A lazy hook that awaits `container.close()` makes `close` wait for ever: the load that the hook belongs to is in flight, and `close` waits for it.
 // - A constructor that calls `close()` synchronously inside its own lazy build is not waited for: the load is recorded after its constructors have returned, so that
 //   `close` runs while the build is under way and misses the instances that the build makes.
-import { isToken, moduleMetadataOf, Scope, tokenName } from './declarations.ts'
+import { assertNever, formatUnknown, isToken, moduleMetadataOf, Scope, tokenName } from './declarations.ts'
 import type { ClassToken, DynamicModule, LazyModuleSource, Token } from './declarations.ts'
 import {
   buildProviderLookup,
@@ -111,7 +111,7 @@ interface LazyEntry {
 
 /** Why `load` is refused from now on: the cleanup of a failed start began, the container closed, or a host bridge froze/shared the container. `root` names the root module. */
 export interface LoadRefusal {
-  readonly kind: 'failed-start' | 'closed' | 'shared'
+  readonly kind: 'failed-start' | 'closed' | 'shared' | 'detached'
   readonly root: string
 }
 
@@ -123,6 +123,8 @@ function refusalText(refusal: LoadRefusal): string {
       return `LazyModuleLoader.load() was called after the container of ${refusal.root} was closed: a module loaded now would never be closed. Fix: stop the callers of load before close.`
     case 'shared':
       return `LazyModuleLoader.load() was called after the container of ${refusal.root} was frozen/shared: this start has no host lazy-load port to freeze new lazy modules. Fix: load lazy modules before sharing the container, or start with a host port via startWithHostPort().`
+    case 'detached':
+      return `LazyModuleLoader.load() was called while the container of ${refusal.root} is detached for host sharing. Fix: finish or restore the takeTables() transaction before loading lazy modules.`
     default:
       return assertNever(refusal.kind)
   }
@@ -227,10 +229,6 @@ interface ChannelRoute {
 
 type LoaderRoute = ScopeRoute | ChannelRoute
 
-function assertNever(value: never): never {
-  throw new Error(`unhandled case: ${JSON.stringify(value)}`)
-}
-
 const beforeStart = (): TypeError =>
   new TypeError('LazyModuleLoader.load() was called before the start had made the providers of the root graph. Fix: call it from a hook or later, not from a constructor.')
 
@@ -246,28 +244,8 @@ export interface Readiness {
 }
 
 /** Injectable in any provider, as in NestJS. Made by the start, never by a caller. */
-export class LazyModuleLoader {
-  readonly #route: LoaderRoute
-  readonly #readiness: Readiness
-
-  /** For the start only: a loader of the providers of one lazy module has it in `route.bound` (see the head of this file). */
-  constructor(route: LoaderRoute, readiness: Readiness = { ready: false }) {
-    this.#route = route
-    this.#readiness = readiness
-  }
-
-  /** The loader for the providers of `entry`: the same route, bound to the lazy module. */
-  #boundTo(entry: LazyEntry, readiness: Readiness): LazyModuleLoader {
-    const route = this.#route
-    switch (route.kind) {
-      case 'scope':
-        return new LazyModuleLoader({ ...route, bound: entry }, readiness)
-      case 'channel':
-        return new LazyModuleLoader({ ...route, bound: { source: entry.source, name: entry.graph.root.name } }, readiness)
-      default:
-        return assertNever(route)
-    }
-  }
+export abstract class LazyModuleLoader {
+  protected constructor() {}
 
   /**
    * Loads the module that `source` gives. `source` is the function that a module lists in `lazyModules`. Rejects with `StartError` (path from the root module) when a
@@ -276,7 +254,35 @@ export class LazyModuleLoader {
    * A call made after the cleanup of a failed start began is refused with `TypeError` too, since nothing would close what it makes.
    * A loader of the channel form sends the request and rethrows the error of the answer.
    */
-  async load(source: LazyModuleSource): Promise<ModuleRef> {
+  abstract load(source: LazyModuleSource): Promise<ModuleRef>
+}
+
+/** Concrete loader constructed by `start` and `serveLoads`; unexported so `dist/lazy.d.ts` exposes only `abstract class LazyModuleLoader`. */
+class RoutedLazyModuleLoader extends LazyModuleLoader {
+  readonly #route: LoaderRoute
+  readonly #readiness: Readiness
+
+  /** For the start only: a loader of the providers of one lazy module has it in `route.bound` (see the head of this file). */
+  constructor(route: LoaderRoute, readiness: Readiness = { ready: false }) {
+    super()
+    this.#route = route
+    this.#readiness = readiness
+  }
+
+  /** The loader for the providers of `entry`: the same route, bound to the lazy module. */
+  #boundTo(entry: LazyEntry, readiness: Readiness): RoutedLazyModuleLoader {
+    const route = this.#route
+    switch (route.kind) {
+      case 'scope':
+        return new RoutedLazyModuleLoader({ ...route, bound: entry }, readiness)
+      case 'channel':
+        return new RoutedLazyModuleLoader({ ...route, bound: { source: entry.source, name: entry.graph.root.name } }, readiness)
+      default:
+        return assertNever(route)
+    }
+  }
+
+  override async load(source: LazyModuleSource): Promise<ModuleRef> {
     const route = this.#route
     switch (route.kind) {
       case 'channel': {
@@ -371,7 +377,7 @@ export class LazyModuleLoader {
     const existing = new Map(ready.instances)
     const bounds: Readiness[] = []
     for (const [provider, instance] of existing) {
-      if (instance instanceof LazyModuleLoader && instance.#route.bound === undefined) {
+      if (instance instanceof RoutedLazyModuleLoader && instance.#route.bound === undefined) {
         const readiness: Readiness = { ready: false }
         bounds.push(readiness)
         existing.set(provider, instance.#boundTo(entry, readiness))
@@ -395,11 +401,22 @@ export class LazyModuleLoader {
     releaseProviderEntries(order.creation)
     ready.lazy.releaseModules(order.creation)
     entry.loaded = true
-    const ownSlots = buildSlotTable(lookupNodesOf([entry.graph.root]), ready.instances)
+    const ownLookupNodes = lookupNodesOf([entry.graph.root])
+    const ownSlots = buildSlotTable(ownLookupNodes, ready.instances)
     const wideSlots = buildSlotTable(lookupNodesOf([...entry.graph.modules, ...entry.known]), ready.instances)
-    const ownProviderLookup = buildProviderLookup(entry.graph.root.providers)
-    return new LoadedModule(entry.graph.root.name, entry.graph.root.providers, ownSlots, wideSlots, ownProviderLookup, ready)
+    const ownProviderLookup = buildProviderLookup(ownLookupNodes)
+    return new LoadedModule(entry.graph.root.name, ownLookupNodes, ownSlots, wideSlots, ownProviderLookup, ready)
   }
+}
+
+/** Internal factory for `start.ts`; constructs a root-level `LazyModuleLoader` without exposing an internal constructor on `LazyModuleLoader`. */
+export function createRootLoader(
+  target: { readonly kind: 'scope'; readonly scope: LazyScope } | { readonly kind: 'channel'; readonly loads: LazyLoadSender },
+  readiness: Readiness = { ready: false },
+): LazyModuleLoader {
+  return target.kind === 'scope'
+    ? new RoutedLazyModuleLoader({ kind: 'scope', scope: target.scope, bound: undefined }, readiness)
+    : new RoutedLazyModuleLoader({ kind: 'channel', loads: target.loads, bound: undefined }, readiness)
 }
 
 /** The `ModuleRef` of one lazy module. A class, so that its generic methods are declarations. */
@@ -488,7 +505,7 @@ async function answerLoad(request: LazyLoadRequest, scope: LazyScope): Promise<v
   const load =
     scope.refused === undefined && scope.ready !== undefined && request.from !== undefined && caller === undefined
       ? Promise.reject(new TypeError('LazyModuleLoader.load() was asked on behalf of a lazy module that the graph does not list. Fix: a request names the module of its caller by the function that the module lists in lazyModules.'))
-      : new LazyModuleLoader({ kind: 'scope', scope, bound: caller }).load(request.source)
+      : new RoutedLazyModuleLoader({ kind: 'scope', scope, bound: caller }).load(request.source)
   const answer = await load.then(
     (module): LazyLoadReply => ({ ok: true, module }),
     (error: unknown): LazyLoadReply => ({ ok: false, error }),
@@ -511,7 +528,7 @@ export function lazyCoreModule(loader: LazyModuleLoader, supplied: readonly Toke
   const uniqueSupplied: Token[] = []
   const seen = new Set<Token>()
   for (const token of supplied) {
-    if (!isToken(token)) throw new TypeError(`StartOptions.supplied takes tokens (class, TypeId, string, or symbol), got ${String(token)}`)
+    if (!isToken(token)) throw new TypeError(`StartOptions.supplied takes tokens (class, TypeId, string, or symbol), got ${formatUnknown(token)}`)
     if (!seen.has(token)) {
       seen.add(token)
       uniqueSupplied.push(token)
@@ -535,7 +552,7 @@ const settle = (source: LazyModuleSource): Promise<Settled> =>
   )
 
 const threwText = (node: ModuleNode, cause: unknown): string =>
-  `The function listed in lazyModules of ${node.name} threw: ${cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause)}`
+  `The function listed in lazyModules of ${node.name} threw: ${formatUnknown(cause)}`
 const noModuleText = (node: ModuleNode): string => `The function listed in lazyModules of ${node.name} gave something that is no module (a module class or a record with a module field).`
 const isModule = (value: unknown): value is Function | DynamicModule => typeof value === 'function' || isDynamicModule(value)
 
@@ -557,6 +574,8 @@ export interface LazyEntries {
    * is entered. The parameter stays for the first form, which releases the modules of each build as it ends.
    */
   readonly releaseModules: (modules: readonly ModuleNode[]) => void
+  /** True while an on-demand `enter()` walk is in flight (blocks `takeTables()`). */
+  readonly hasInFlightEnter: () => boolean
 }
 
 /**
@@ -618,7 +637,7 @@ export async function inspectLazyModules(root: ModuleGraph, problems: GraphProbl
     }
   }
   await walk(root, root.modules, null)
-  return { entries, enter: async () => undefined, releaseModules: releaseModuleEntries }
+  return { entries, enter: async () => undefined, releaseModules: releaseModuleEntries, hasInFlightEnter: () => false }
 }
 
 /**
@@ -706,5 +725,5 @@ export function lazyEntriesOnDemand(root: ModuleGraph): LazyEntries {
     }
     return running
   }
-  return { entries, enter, releaseModules: releaseWhenEntered }
+  return { entries, enter, releaseModules: releaseWhenEntered, hasInFlightEnter: () => entering.size > 0 }
 }
