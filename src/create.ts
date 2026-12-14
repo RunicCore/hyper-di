@@ -15,7 +15,7 @@
 //
 // `existing` holds the instances that were made before (the root graph, for a lazy module): an ask for one of them gets that object and makes no
 // second one, and `instances` of the result holds only the providers that this call made.
-import { factoryOf, genericBaseOf, Scope, tokenName } from './declarations.ts'
+import { factoryOf, genericBaseOf, REQUEST_SCOPE_FIX, Scope, tokenName } from './declarations.ts'
 import type { ClassToken, Token } from './declarations.ts'
 import { modulePath } from './graph.ts'
 import type { ModuleNode, ProviderNode } from './graph.ts'
@@ -51,7 +51,7 @@ export class StartError extends Error {
   }
 }
 
-/** What a container holds for a provider: any object, as the class of the provider made it. A named type for host multi-realm bridges (`@hyperts/di/internal`). */
+/** What a container holds for a provider: any object, as the class of the provider made it. A named type for host runtime bridges (`@hyperts/di/internal`). */
 export interface Instance {}
 
 /**
@@ -121,7 +121,7 @@ export function sharedTokens(nodes: readonly ProviderNode[], numbered: ReadonlyM
   return tokens
 }
 
-const REQUEST_SCOPE_ERROR = 'Scope.REQUEST, which is not supported. Fix: keep the per-request state in a RequestLocal<T> and give the provider the default scope.'
+const REQUEST_SCOPE_ERROR = `Scope.REQUEST, which is not supported. ${REQUEST_SCOPE_FIX}`
 
 /** Prebuilt O(1) token-to-slot table: maps each token (and generic base class fallback) to a dense slot index into `providers` and `instances`. */
 export interface SlotTable {
@@ -182,7 +182,7 @@ export function getFromSlotTable<T>(table: SlotTable, token: Token, where = ''):
   return tokenValue<T>(found.value, token, found.label, where)
 }
 
-/** O(1) class-token lookup from a prebuilt `SlotTable`, narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+/** O(1) class-token lookup from a prebuilt `SlotTable`, narrowed via `instanceof` without unsafe casts. */
 export function getFromSlotTableClass<T>(table: SlotTable, token: ClassToken<T>, where = ''): T {
   const found = slotLookup(table, token, where)
   return classTokenValue(found.value, token, found.label, where)
@@ -443,7 +443,7 @@ export async function createProviders(
   return created
 }
 
-/** Narrows a provider value to `T` via `instanceof token` with no cast, so HyperTS proves the class and keeps it sealed. */
+/** Narrows a provider value to `T` via `instanceof token` without an unsafe cast. */
 function classTokenValue<T>(value: unknown, token: ClassToken<T>, label: string, where = ''): T {
   if (!(value instanceof token)) {
     throw new TypeError(`${label} for ${tokenName(token)}${where} did not produce an instance of ${tokenName(token)}.`)
@@ -451,7 +451,7 @@ function classTokenValue<T>(value: unknown, token: ClassToken<T>, label: string,
   return value
 }
 
-/** The value a provider made, as the type its token names. For class constructor tokens, checks `instanceof`; non-class tokens (`TypeId`, string, symbol) retain `value as T` in a plain function because the native core accepts `as T` only as the result of a function that returns `T`, not inside an async function. */
+/** The value a provider made, as the type its token names. Class constructor tokens check `instanceof`; non-class tokens (`TypeId`, string, symbol) return `value as T` in a sync helper. */
 function tokenValue<T>(value: unknown, token: Token, label: string, where = ''): T {
   if (typeof token === 'function') {
     if (!(value instanceof token)) {
@@ -510,7 +510,7 @@ export async function resolveByToken<T>(
   return tokenValue<T>(made.value, token, made.label, where)
 }
 
-/** Like `resolveByToken`, for a class constructor token narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+/** Like `resolveByToken`, for a class constructor token narrowed via `instanceof` without unsafe casts. */
 export async function resolveByClass<T>(
   providers: readonly ProviderNode[],
   suppliable: ReadonlyMap<Token, ProviderNode>,

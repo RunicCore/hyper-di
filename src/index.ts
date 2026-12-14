@@ -5,7 +5,6 @@ export type { GraphProblem, ModuleGraph, ModuleNode, ProblemKind, ProviderNode }
 export { StartError } from './create.ts'
 export type { ShutdownFailure } from './create.ts'
 export { BeforeApplicationShutdown, OnApplicationBootstrap, OnApplicationShutdown, OnModuleDestroy, OnModuleInit } from './hooks.ts'
-export { LazyCallerGone, LazyModuleLoader, ModuleRef } from './lazy.ts'
-export type { LazyLoadReceiver, LazyLoadReply, LazyLoadRequest, LazyLoadSender, LazyPort } from './lazy.ts'
+export { LazyModuleLoader, ModuleRef } from './lazy.ts'
 export { checkStart, start } from './start.ts'
 export type { AbortSignalLike, Container, StartOptions } from './start.ts'

@@ -56,7 +56,7 @@ console.log(container.getClass(AppService).run())
 
 - **Fail before construction:** `checkModuleGraph` and `checkStart` validate missing providers, ambiguous tokens, module/provider cycles, and invalid scopes before running a single constructor or opening a single socket.
 - **O(1) lookups:** `Container` and `ModuleRef` resolve singletons via a prebuilt dense `SlotTable` and transient providers via a prebuilt `ProviderLookup` (including generic `TypeId` base-class fallback).
-- **Zero `reflect-metadata`:** Uses explicit `describeClass(...)` or build-time rewrites (`@exprtlabs/golem-di`, `@hyperts/compiler`, `@hyperts/ui`).
+- **Zero `reflect-metadata`:** Uses explicit `describeClass(...)` or compile-time DI build rewrites (for example `@exprtlabs/golem-di`).
 - **Stage 3 & legacy decorators:** `Module`, `Global`, and `Injectable` support both legacy `experimentalDecorators` and TC39 Stage 3 class decorators.
 - **Explicit disposal & cancellation:** `Container` implements `[Symbol.asyncDispose]()`, and `start()` / `checkStart()` accept `{ signal?: AbortSignalLike }`.
 - **Strict scope rules:** `Scope.DEFAULT` (singleton) and `Scope.TRANSIENT` are supported; `Scope.REQUEST` and transient controllers are consistently refused.
@@ -67,7 +67,7 @@ console.log(container.getClass(AppService).run())
 
 1. **Contagious scope bubbling:** Marking one leaf provider `Scope.REQUEST` silently forces every service, guard, interceptor, and controller that depends on it to become request-scoped too. One leaf annotation can convert half the application graph from singletons into per-request allocations.
 2. **Per-request DI subgraph rebuilds & GC stalls:** Instead of an O(1) singleton lookup, every incoming request creates a new DI context, walks the dependency chain, and instantiates fresh copies of controllers and services. Under load, this adds significant CPU overhead and V8 GC pause spikes to `p99` tail latency.
-3. **Broken multi-realm / immutable container sharing:** A container whose singletons are frozen once at boot cannot allocate new request-scoped provider graphs across worker realms.
+3. **Breaks immutable boot-time containers:** A container built and frozen once at startup cannot allocate new request-scoped provider graphs on the fly.
 4. **Ambiguous cleanup on aborts and timers:** Request-scoped instances have fragile teardown semantics when clients disconnect mid-stream or background timers outlive a request.
 
 ### Scope Comparison

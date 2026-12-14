@@ -21,8 +21,8 @@
 ## Container, Lazy Loading & Lifecycle (`@hyperts/di`)
 
 - `start(root, options?: StartOptions): Promise<Container>`
-  - `StartOptions`: `{ loads?: LazyPort, supplied?: readonly Token[], lazyChecked?: boolean, signal?: AbortSignalLike }`
-  - `AbortSignalLike`: `{ readonly aborted: boolean, readonly reason?: unknown, throwIfAborted(): void }` (satisfied structurally by Web, Node.js, Workers, Deno, Bun, and HyperTS `AbortSignal` with zero ambient type dependencies).
+  - `StartOptions`: `{ supplied?: readonly Token[], lazyChecked?: boolean, signal?: AbortSignalLike }`
+  - `AbortSignalLike`: `{ readonly aborted: boolean, readonly reason?: unknown, throwIfAborted(): void }` (satisfied structurally by Web, Node.js, Workers, Deno, Bun, and native `AbortSignal` with zero ambient type dependencies).
 - `checkStart(root, options?: Pick<StartOptions, 'supplied' | 'signal'>): Promise<void>` — Validates the root graph and all declared lazy modules without constructing providers or running hooks.
 - `checkModuleGraph(root): ModuleGraph` — Validates the module graph synchronously before any constructor runs, throwing `ModuleGraphError` listing every problem.
 - `Container`:
@@ -55,10 +55,12 @@ const lazyModel = await lazyRef.resolveClass(LazyTaskModel, new Map([[RouteProps
   - `OnModuleDestroy` (`onModuleDestroy()`)
   - `BeforeApplicationShutdown` (`beforeApplicationShutdown(signal?: string)`)
   - `OnApplicationShutdown` (`onApplicationShutdown(signal?: string)`)
-- Errors & Lazy Channel Types: `ModuleGraphError`, `StartError`, `LazyCallerGone`, `LazyPort`, `LazyLoadRequest`, `LazyLoadReply`, `LazyLoadSender`, `LazyLoadReceiver`.
+- Errors: `ModuleGraphError`, `StartError`.
 
 ## Build & Host Bridge Internals (`@hyperts/di/internal`)
 
-- Build-time rewrite helpers emitted by `@exprtlabs/golem-di`, `@hyperts/compiler`, and `@hyperts/ui`: `bindId`, `diArg`, `typeIdFor`.
-- Read-only metadata & host-bridge helpers: `moduleMetadataOf`, `isGlobalModule`, `keyOfTypeId`, `tokenName`, `buildProviderLookup`, `lookupNodesOf`, `sharedTokens`, `takeTables`, `portAttach`, `serveLoads`, `rebindPlan`, `cleanUpFailedStart`.
-- Exported bridge types: `Created`, `Instance`, `ProviderLookup`, `HookKind`, `FinishedLoad`, `KeepLoad`, `LazyEntries`, `LazyScope`, `LoadRefusal`, `ShutdownPlan`, `ModuleOrder`, `HookInvoke`, `Taken`.
+Optional low-level entry point for compile-time DI build plugins and custom host runtimes (such as frozen/shared container hosts). Typical Node.js, Deno, Bun, and Web browser applications do not need this entry point.
+
+- Build-time rewrite helpers (for example `@exprtlabs/golem-di` or compiler transforms): `bindId`, `diArg`, `typeIdFor`.
+- Host-runtime bridge & read-only metadata helpers: `startWithHostPort`, `takeTables`, `portAttach`, `serveLoads`, `LazyCallerGone`, `moduleMetadataOf`, `isGlobalModule`, `keyOfTypeId`, `tokenName`, `buildProviderLookup`, `lookupNodesOf`, `sharedTokens`, `rebindPlan`, `cleanUpFailedStart`.
+- Exported bridge types: `HostStartOptions`, `LazyPort`, `LazyLoadRequest`, `LazyLoadReply`, `LazyLoadSender`, `LazyLoadReceiver`, `Created`, `Instance`, `ProviderLookup`, `HookKind`, `FinishedLoad`, `KeepLoad`, `LazyEntries`, `LazyScope`, `LoadRefusal`, `ShutdownPlan`, `ModuleOrder`, `HookInvoke`, `Taken`.

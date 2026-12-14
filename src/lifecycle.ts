@@ -210,7 +210,7 @@ function* groupsOf(plans: readonly ShutdownPlan[], from: number, to: number): Ge
 /**
  * `close()` of NestJS, with the stop of its server between the last two kinds: the hooks of a group start together (one that throws does not stop the others of its
  * group from starting) and are awaited together, all of them, so `stop` never starts while a hook of the group before it still runs. onModuleDestroy and
- * beforeApplicationShutdown run first; a group with a rejection is the last group that runs. Then `stop` runs, also after that rejection (a realm that does not end keeps
+ * beforeApplicationShutdown run first; a group with a rejection is the last group that runs. Then `stop` runs, also after that rejection (a server or background worker that does not stop keeps
  * the process alive). onApplicationShutdown runs after `stop`, unless a hook before it threw, and also after `stop` rejected. Every error is kept, in the order that they
  * happened: `close` rejects with the one error, or with an `AggregateError` of all (as `server.close()` does). `plans` are in the order that they close: the lazy loads,
  * newest first, then the root.

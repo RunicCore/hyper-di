@@ -31,9 +31,9 @@
 // - An unawaited load in a hook or constructor counts as a wait: the module is recorded as waiting until that load ends, so a load that the hook
 //   starts and forgets can be refused as part of a circle that the hook never waited on.
 //
-// Loads on a channel: `start(root, { loads })` makes the loader of every provider a send end only (`LazyLoadSender`); the lazy state stays on the main realm,
-// where `serveLoads` takes each request from the receive end and runs it on a loader of the local form. A caller on any realm, the main one too,
-// goes the same way. The channel types belong to this file so `@hyperts/di` imports nothing of a threads library.
+// Loads on a host channel (`@hyperts/di/internal`): `startWithHostPort(root, { loads })` makes the loader of every provider a send end only (`LazyLoadSender`); the lazy state stays on the host container,
+// where `serveLoads` takes each request from the receive end and runs it on a loader of the local form. Every caller goes the same way.
+// The channel types belong to this file so `@hyperts/di` stays zero-dependency.
 // A channel loader refuses a call before its providers exist on its own, with the text of the scope form, because it can read no state: its maker sets `Readiness.ready`.
 // Readiness is an object that the loader holds (and its maker keeps) because a shared host copy must be ready too without relying on static blocks.
 //
@@ -79,14 +79,14 @@ export abstract class ModuleRef {
    * a token that it does not offer throws. `{ strict: false }` looks in the whole graph that the lazy module resolves against: the root graph and its own modules.
    */
   abstract get<T = unknown>(token: Token, options?: { readonly strict?: boolean | undefined }): T
-  /** Like `get`, for a class constructor token narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+  /** Like `get`, for a class constructor token narrowed via `instanceof` without unsafe casts. */
   abstract getClass<T>(token: ClassToken<T>, options?: { readonly strict?: boolean | undefined }): T
   /**
    * A new instance of the transient provider of the lazy module itself that `token` names, as `Container.resolve` makes one for the root: its parameters come from the lazy module, its imports
    * and the root, and `supplied` gives the value of a token that `StartOptions.supplied` named. The caller owns the instance: `close` runs no hook of it.
    */
   abstract resolve<T = unknown>(token: Token, supplied?: ReadonlyMap<Token, unknown>): Promise<T>
-  /** Like `resolve`, for a class constructor token narrowed via `instanceof` without casts so HyperTS keeps the class sealed. */
+  /** Like `resolve`, for a class constructor token narrowed via `instanceof` without unsafe casts. */
   abstract resolveClass<T>(token: ClassToken<T>, supplied?: ReadonlyMap<Token, unknown>): Promise<T>
 }
 
@@ -109,7 +109,7 @@ interface LazyEntry {
   readonly waits: Map<LazyEntry, number>
 }
 
-/** Why `load` is refused from now on: the cleanup of a failed start began, the container closed, or `shareContainer` shared it. Each of the first two: a module loaded now would never be closed. `root` names the root module. */
+/** Why `load` is refused from now on: the cleanup of a failed start began, the container closed, or a host bridge froze/shared the container. `root` names the root module. */
 export interface LoadRefusal {
   readonly kind: 'failed-start' | 'closed' | 'shared'
   readonly root: string
@@ -122,7 +122,7 @@ function refusalText(refusal: LoadRefusal): string {
     case 'closed':
       return `LazyModuleLoader.load() was called after the container of ${refusal.root} was closed: a module loaded now would never be closed. Fix: stop the callers of load before close.`
     case 'shared':
-      return `LazyModuleLoader.load() was called after shareContainer shared the container of ${refusal.root}: the loads port of this start cannot freeze a lazy module for other realms. Fix: load the lazy modules before shareContainer, or start with a port that lazyPort made.`
+      return `LazyModuleLoader.load() was called after the container of ${refusal.root} was frozen/shared: this start has no host lazy-load port to freeze new lazy modules. Fix: load lazy modules before sharing the container, or start with a host port via startWithHostPort().`
     default:
       return assertNever(refusal.kind)
   }
@@ -142,11 +142,11 @@ export interface LazyScope {
         readonly supplied: ReadonlyMap<Token, ProviderNode>
         /** What `close` runs for each lazy load that finished, in the order that they finished (the plan of the root is the start's own). */
         readonly shutdown: ShutdownPlan[]
-        /** Set by a host multi-realm port bridge (`@hyperts/di/internal`): keeps what a lazy load made, frozen, in place of the instances themselves. */
+        /** Set by a host port bridge (`@hyperts/di/internal`): keeps what a lazy load made, frozen, in place of the instances themselves. */
         keep?: KeepLoad | undefined
       }
     | undefined
-  /** Set by a host port bridge (`portAttach`): `close` and a failed start end the port, and a share calls `sharePort` with the copies and the `ready` of the start. */
+  /** Set by a host port bridge (`portAttach`): `close` and a failed start end the port, and sharing calls `sharePort` with the copies and the `ready` of the start. */
   endPort?: (() => void) | undefined
   sharePort?: ((copies: ReadonlyMap<ProviderNode, unknown>, ready: NonNullable<LazyScope['ready']>) => void) | undefined
 }
@@ -165,16 +165,16 @@ export interface FinishedLoad {
   readonly plan: ShutdownPlan
 }
 
-/** How a host multi-realm port attaches its steps to the scope of the start that serves it (`@hyperts/di/internal`); a start with a port that has none refuses it by name, and a start with no port calls none of that code. */
+/** How a host port bridge attaches its steps to the scope of the start that serves it (`@hyperts/di/internal`); a start with a port that has none refuses it by name, and a standard `start()` calls none of that code. */
 export const portAttach = new WeakMap<LazyPort, (scope: LazyScope) => void>()
 
 /** The answer to a load request: the module, or the error that the load threw. */
 export type LazyLoadReply = { readonly ok: true; readonly module: ModuleRef } | { readonly ok: false; readonly error: unknown }
 
-/** The send end of the loads channel. A loader that holds only this has no lazy state and loads on the main realm. */
+/** The send end of the host lazy-loads channel (`@hyperts/di/internal`). A loader that holds only this has no local lazy state and delegates loads to the host owner. */
 export interface LazyLoadSender {
   /**
-   * Asks the main realm to load `source`, for the providers of the lazy module that `from` names (`undefined` for the root providers), and waits for its answer.
+   * Asks the host owner to load `source`, for the providers of the lazy module that `from` names (`undefined` for the root providers), and waits for its answer.
    * Rejects only when the channel cannot carry the request or the answer.
    */
   request(source: LazyModuleSource, from: LazyModuleSource | undefined): Promise<LazyLoadReply>
@@ -188,7 +188,7 @@ export interface LazyLoadRequest {
   reply(answer: LazyLoadReply): Promise<void>
 }
 
-/** What `LazyLoadRequest.reply` rejects with when the caller left (its realm ended, its reply end closed). The load stays done and kept; the loop drops the answer and goes on. */
+/** What `LazyLoadRequest.reply` rejects with when the caller disconnected (its worker/isolate ended or its reply end closed). The load stays done and kept; the loop drops the answer and goes on. */
 export class LazyCallerGone extends Error {
   constructor(message = 'the caller of the lazy load is gone') {
     super(message)
@@ -196,10 +196,10 @@ export class LazyCallerGone extends Error {
   }
 }
 
-/** The receive end of the loads channel. The iteration ends when the owner closes the channel; any other failure of it is a fault and ends the loop with its error. */
+/** The receive end of the host lazy-loads channel (`@hyperts/di/internal`). The iteration ends when the owner closes the channel; any other failure of it is a fault and ends the loop with its error. */
 export type LazyLoadReceiver = AsyncIterable<LazyLoadRequest>
 
-/** The loads channel of one start: `start` keeps the receive end and gives the send end to every loader. A port serves one start, through its `portAttach` entry. */
+/** The host lazy-loads channel of one `startWithHostPort` (`@hyperts/di/internal`): the start keeps the receive end and gives the send end to every loader. A port serves one start, through its `portAttach` entry. */
 export interface LazyPort {
   readonly sender: LazyLoadSender
   readonly receiver: LazyLoadReceiver
@@ -211,14 +211,14 @@ interface BoundModule {
   readonly name: string
 }
 
-/** The lazy state is held here: level 1, and the loader that serves the requests on the main realm. `bound` is the lazy module of the providers that got the loader. */
+/** The lazy state is held locally in this container. `bound` is the lazy module of the providers that got the loader. */
 interface ScopeRoute {
   readonly kind: 'scope'
   readonly scope: LazyScope
   readonly bound: LazyEntry | undefined
 }
 
-/** The loader holds the send end only: the lazy state stays on the main realm. */
+/** The loader holds the send end only: the lazy state stays on the host owner. */
 interface ChannelRoute {
   readonly kind: 'channel'
   readonly loads: LazyLoadSender
@@ -462,10 +462,9 @@ function waitChain(from: LazyEntry, to: LazyEntry, seen = new Set<LazyEntry>()):
 }
 
 /**
- * Serves the requests of `receiver` on the main realm: each one runs on a loader of the scope form, as a load at level 1, and its answer goes back with `reply`. A request
+ * Serves the requests of `receiver` on the host owner (`@hyperts/di/internal`): each one runs on a local loader and sends its answer back with `reply`. A request
  * is answered while the next is taken, so a load that waits for another does not hold the channel. The promise ends when the owner closes the channel. It rejects with the
- * fault of the receive end, or of a `reply` that rejects with anything but `LazyCallerGone` (the loop would be gone while callers wait: nothing here catches it, the
- * caller of `serveLoads` is the fault path). An answer to a caller that is gone is dropped.
+ * fault of the receive end, or of a `reply` that rejects with anything but `LazyCallerGone`. An answer to a caller that is gone is dropped.
  */
 export async function serveLoads(receiver: LazyLoadReceiver, scope: LazyScope): Promise<void> {
   let fault: (error: unknown) => void = () => undefined

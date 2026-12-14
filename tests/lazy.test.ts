@@ -3,10 +3,11 @@
 // root providers that a lazy provider asks for are the root's own objects. Decorators are plain calls and describeClass is written by hand, as the build writes it.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Global, Injectable, LazyCallerGone, LazyModuleLoader, Module, ModuleGraphError, OnApplicationBootstrap, OnModuleInit, Scope, StartError, describeClass, start } from '../src/index.ts'
-import { portAttach, serveLoads } from '../src/lazy.ts'
+import { Global, Injectable, LazyModuleLoader, Module, ModuleGraphError, OnApplicationBootstrap, OnModuleInit, Scope, StartError, describeClass, start } from '../src/index.ts'
+import { LazyCallerGone, portAttach, serveLoads, startWithHostPort } from '../src/internal.ts'
 import { checkStart } from '../src/start.ts'
-import type { DynamicModule, GraphProblem, LazyLoadReceiver, LazyLoadRequest, LazyLoadSender, LazyModuleSource, LazyPort, Token } from '../src/index.ts'
+import type { DynamicModule, GraphProblem, LazyModuleSource, Token } from '../src/index.ts'
+import type { LazyLoadReceiver, LazyLoadRequest, LazyLoadSender, LazyPort } from '../src/internal.ts'
 
 interface PartOptions {
   readonly params?: readonly Token[]
@@ -754,7 +755,7 @@ test('a load that a caller with only the send end asks for runs once on the main
   const log: string[] = []
   const { Shared, LazyService, loadLazy, Root } = rootWithSharedAndLazy(log)
   const channel = loadsChannel()
-  const container = await start(Root, { loads: channel.port })
+  const container = await startWithHostPort(Root, { loads: channel.port })
   const loader = container.get<LazyModuleLoader>(LazyModuleLoader)
 
   const [first, second] = await Promise.all([loader.load(loadLazy), channel.port.sender.request(loadLazy, undefined)])
@@ -778,7 +779,7 @@ test('a failed load comes back on the channel as the error itself, and the next 
   const loadLazy = async () => LazyModule
   const Root = moduleOf(log, 'Root', { lazyModules: [loadLazy] })
   const channel = loadsChannel()
-  const loader = (await start(Root, { loads: channel.port })).get<LazyModuleLoader>(LazyModuleLoader)
+  const loader = (await startWithHostPort(Root, { loads: channel.port })).get<LazyModuleLoader>(LazyModuleLoader)
 
   await assert.rejects(loader.load(loadLazy), (error: unknown) => error instanceof StartError && error.path.join(' > ') === 'Root > LazyModule (lazy) > LazyService > constructor')
   failing = false
@@ -795,7 +796,7 @@ test('a request on behalf of a lazy module that waits for its own load is refuse
   const loadItself = async () => Own
   const Root = moduleOf(log, 'Root', { lazyModules: [loadItself] })
   const channel = loadsChannel()
-  const loader = (await start(Root, { loads: channel.port })).get<LazyModuleLoader>(LazyModuleLoader)
+  const loader = (await startWithHostPort(Root, { loads: channel.port })).get<LazyModuleLoader>(LazyModuleLoader)
 
   assert.match(await causeOf(loader.load(loadItself)), /A hook or constructor of Own \(lazy\) loads Own \(lazy\) itself/)
   channel.close()
@@ -809,7 +810,7 @@ test('a request that comes after a failed start is refused on the main realm, by
   const Root = moduleOf(log, 'Root', { providers: [Broken], lazyModules: [loadLazy] })
   const channel = loadsChannel()
 
-  await assert.rejects(start(Root, { loads: channel.port }), StartError)
+  await assert.rejects(startWithHostPort(Root, { loads: channel.port }), StartError)
   const answer = await channel.port.sender.request(loadLazy, undefined)
 
   assert.ok(!answer.ok)
@@ -840,7 +841,7 @@ test('a root constructor that loads through the channel is refused at once by th
   const Root = moduleOf(log, 'Root', { providers: [Eager], lazyModules: [loadLazy] })
   const channel = loadsChannel()
 
-  const container = await start(Root, { loads: channel.port })
+  const container = await startWithHostPort(Root, { loads: channel.port })
   const outcome = await container.get<InstanceType<typeof Eager>>(Eager).outcome
 
   assert.ok(outcome instanceof TypeError)
@@ -857,7 +858,7 @@ test('a constructor of a lazy module that loads its own module through the chann
   const Own = moduleOf(log, 'Own', { providers: [Eager] })
   const Root = moduleOf(log, 'Root', { lazyModules: [loadOwn] })
   const channel = loadsChannel()
-  const container = await start(Root, { loads: channel.port })
+  const container = await startWithHostPort(Root, { loads: channel.port })
 
   const lazy = await container.get<LazyModuleLoader>(LazyModuleLoader).load(loadOwn)
   const outcome = await lazy.get<InstanceType<typeof Eager>>(Eager).outcome
@@ -938,18 +939,18 @@ test('a second start on a port that another start serves is refused by name', as
   const log: string[] = []
   const Root = moduleOf(log, 'Root', {})
   const channel = loadsChannel()
-  await start(Root, { loads: channel.port })
+  await startWithHostPort(Root, { loads: channel.port })
 
-  await assert.rejects(start(Root, { loads: channel.port }), /loads port that another start already serves/)
+  await assert.rejects(startWithHostPort(Root, { loads: channel.port }), /loads port that another start already serves/)
   channel.close()
 })
 
-test('a start with a loads port that lazyPort did not make is refused by name', async () => {
+test('a start with a loads port that has no portAttach handler is refused by name', async () => {
   // protects: T-3365 a port with no portAttach entry would never be served, so its callers would wait for ever
   const { sender, receiver } = loadsChannel().port
   const Root = moduleOf([], 'Root', {})
 
-  await assert.rejects(start(Root, { loads: { sender, receiver } }), /loads port that nothing serves/)
+  await assert.rejects(startWithHostPort(Root, { loads: { sender, receiver } }), /loads port that nothing serves/)
 })
 
 test('a load after close is refused by its own text, and not as a failed start', async () => {

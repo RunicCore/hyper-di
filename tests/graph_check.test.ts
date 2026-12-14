@@ -311,7 +311,7 @@ test('Scope.REQUEST and forwardRef are start errors whose text names the fix, re
     'missing: AppModule > NeedsMissing > parameter 0 (Missing)',
   ])
   assert.match(problems[1]?.message ?? '', /forwardRef is not supported .*move the part that both sides share into a third provider/)
-  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*RequestLocal<T>/)
+  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*Scope\.DEFAULT.*Scope\.TRANSIENT/)
 })
 
 test('Scope.TRANSIENT is recorded and passes the start check', () => {
@@ -368,7 +368,7 @@ test('a subclass takes the scope of its base class, so a subclass of a REQUEST c
   const problems = startProblems(AppModule)
 
   assert.deepEqual(summary(problems), ['refused: AppModule > PerRequestSub'])
-  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*RequestLocal<T>/)
+  assert.match(problems[0]?.message ?? '', /Scope\.REQUEST.*Scope\.DEFAULT.*Scope\.TRANSIENT/)
 })
 
 test('an ambiguous ask names each candidate with where it comes from, and the fix: list one, or bind one', () => {

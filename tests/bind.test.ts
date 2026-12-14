@@ -39,11 +39,11 @@ test('two providers of one type stop the start with an error that names bind, an
   assert.ok(container.get<Report>(Report).clock instanceof FixedClock)
 })
 
-test('bind that the build did not rewrite throws a TypeError that names bind and the UI build', () => {
+test('bind that the build did not rewrite throws a TypeError that names bind and the build transform', () => {
   // protects: T-2225 R-55: refuse by name in place, never run with a wrong provider
   assert.throws(
     () => bind<object>(FixedClock),
-    (error) => error instanceof TypeError && /bind<T>\(FixedClock\) ran without the HyperTS UI build/.test(error.message),
+    (error) => error instanceof TypeError && /bind<T>\(FixedClock\) ran without a compile-time DI build transform/.test(error.message),
   )
 })
 

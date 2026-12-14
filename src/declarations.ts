@@ -88,7 +88,7 @@ export function typeIdFor(key: string, base?: Function): TypeId {
   return id
 }
 
-/** The key that `typeIdFor` made `id` from, or `undefined` for a `TypeId` that it did not make: the identity of the type that every realm can name, which the object is not. */
+/** The key that `typeIdFor` made `id` from, or `undefined` for a `TypeId` that it did not make: a serializable type identity usable across isolated host environments. */
 export function keyOfTypeId(id: TypeId): string | undefined {
   return typeIdKeys.get(id)
 }
@@ -113,13 +113,13 @@ export function diArg<T>(args: readonly unknown[], index: number): T {
 }
 
 /**
- * Names the provider of a type in a module's `providers`: `bind<Clock>(FixedClock)`. The UI build reads the type argument and rewrites the call into `bindId`,
- * so a call that runs is one that the build did not rewrite. It refuses by name and never guesses a type that it cannot read at run time.
+ * Names the provider of a type in a module's `providers`: `bind<Clock>(FixedClock)`. A compile-time DI build transform reads the type argument and rewrites the call into `bindId`,
+ * so a call that runs is one that was not rewritten. It refuses by name and never guesses a type that it cannot read at run time.
  */
 export function bind<T = never>(cls: new (...args: never[]) => NoInfer<T>): ClassBinding
 export function bind(cls: Function): ClassBinding {
   throw new TypeError(
-    `bind<T>(${tokenName(cls)}) ran without the HyperTS UI build: the build rewrites each direct call of bind with a named type, and this call was not rewritten. Fix: build the app with the HyperTS UI build, or, for a class or a string token (an interface has no run-time value), write { provide: TOKEN, useClass: ${tokenName(cls)} }.`,
+    `bind<T>(${tokenName(cls)}) ran without a compile-time DI build transform: the build plugin rewrites each direct call of bind with a named type, and this call was not rewritten. Fix: enable your DI build plugin (for example @exprtlabs/golem-di), or for a class, symbol, or string token (an interface has no run-time value), write { provide: TOKEN, useClass: ${tokenName(cls)} }.`,
   )
 }
 
@@ -146,6 +146,8 @@ export interface ForwardRef {
 
 export const Scope = { DEFAULT: 0, TRANSIENT: 1, REQUEST: 2 } as const
 export type ScopeValue = (typeof Scope)[keyof typeof Scope]
+export const REQUEST_SCOPE_FIX =
+  'Fix: keep the provider in Scope.DEFAULT and pass per-request state explicitly (or via your framework request context), or use Scope.TRANSIENT with Container.resolve.'
 
 export function forwardRef(resolve: () => unknown): ForwardRef {
   return { forwardRef: resolve }

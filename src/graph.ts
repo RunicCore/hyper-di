@@ -15,6 +15,7 @@ import {
   isToken,
   moduleMetadataOf,
   offersOf,
+  REQUEST_SCOPE_FIX,
   Scope,
   scopeOf,
   tokenName,
@@ -123,7 +124,6 @@ export function modulePath(node: ModuleNode): string[] {
   return path.reverse()
 }
 
-const REQUEST_FIX = 'Fix: keep the per-request state in a RequestLocal<T> and give the provider the default scope.'
 const FORWARD_REF_FIX = 'Fix: move the part that both sides share into a third provider that both of them inject, so that no cycle is needed.'
 
 /** Walks the graph and reports. Returns the graph when it has no problem; throws `ModuleGraphError` with all problems otherwise. */
@@ -253,7 +253,7 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       const offers = explicit === undefined && cls !== undefined ? offersOf(cls) : []
       const node: MutableProviderNode = { module, label, entry, kind, cls, explicit, offers, scope, dependencies, resolved: dependencies.map((): ProviderNode | null => null) }
       if (scope === Scope.REQUEST) {
-        report('refused', `${label} has Scope.REQUEST, which is not supported. ${REQUEST_FIX}`, [...at, label])
+        report('refused', `${label} has Scope.REQUEST, which is not supported. ${REQUEST_SCOPE_FIX}`, [...at, label])
       } else if (kind === 'controller' && scope === Scope.TRANSIENT) {
         report('refused', `${label} is a controller with Scope.TRANSIENT, which is not supported. Fix: give the controller the default scope.`, [...at, label])
       }
@@ -581,7 +581,7 @@ export function inspectModuleGraph(root: Function | DynamicModule, options: Insp
       if (targetScope !== node.scope) {
         node.scope = targetScope
         if (targetScope === Scope.REQUEST) {
-          report('refused', `${node.label} has Scope.REQUEST, which is not supported. ${REQUEST_FIX}`, [...modulePath(node.module), node.label])
+          report('refused', `${node.label} has Scope.REQUEST, which is not supported. ${REQUEST_SCOPE_FIX}`, [...modulePath(node.module), node.label])
         }
       }
     }

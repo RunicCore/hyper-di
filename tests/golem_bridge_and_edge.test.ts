@@ -15,7 +15,8 @@ import {
   describeClass,
   start,
 } from '../src/index.ts'
-import type { AbortSignalLike, DynamicModule, LazyLoadReceiver, LazyLoadReply, LazyLoadRequest, LazyPort, Token, TypeId } from '../src/index.ts'
+import type { AbortSignalLike, DynamicModule, Token, TypeId } from '../src/index.ts'
+import * as publicApi from '../src/index.ts'
 import {
   diArg,
   isGlobalModule,
@@ -24,10 +25,11 @@ import {
   portAttach,
   serveLoads,
   sharedTokens,
+  startWithHostPort,
   takeTables,
   typeIdFor,
 } from '../src/internal.ts'
-import type { LazyScope } from '../src/internal.ts'
+import type { LazyLoadReceiver, LazyLoadReply, LazyLoadRequest, LazyPort, LazyScope } from '../src/internal.ts'
 
 function makeSignal(): { readonly signal: AbortSignalLike; abort(err: Error): void } {
   let aborted = false
@@ -492,7 +494,7 @@ test('start() validates options.loads before running lazyModules and answerLoad 
       async *[Symbol.asyncIterator]() {},
     },
   }
-  await assert.rejects(() => start(RootMod, { loads: fakePort }), /loads port that nothing serves/)
+  await assert.rejects(() => startWithHostPort(RootMod, { loads: fakePort }), /loads port that nothing serves/)
   assert.equal(lazyCalled, false)
 
   // answerLoad over serveLoads reports scope.refused before unknown-caller TypeError
@@ -513,8 +515,15 @@ test('start() validates options.loads before running lazyModules and answerLoad 
   await serveLoads(receiver, refusedScope)
   assert.equal(replies.length, 1)
   assert.equal(replies[0]?.ok, false)
-  assert.match(String(replies[0] && !replies[0].ok ? replies[0].error : ''), /shareContainer/)
+  assert.match(String(replies[0] && !replies[0].ok ? replies[0].error : ''), /frozen\/shared/)
   void portAttach
+})
+
+test('public @hyperts/di entry does not export host-runtime bridge symbols', () => {
+  const keys = new Set(Object.keys(publicApi))
+  for (const internalOnly of ['LazyCallerGone', 'portAttach', 'serveLoads', 'startWithHostPort', 'takeTables']) {
+    assert.equal(keys.has(internalOnly), false, `unexpected host-bridge export on public entry: ${internalOnly}`)
+  }
 })
 
 test('isToken rejects empty-named TypeId objects', () => {

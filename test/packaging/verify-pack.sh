@@ -112,7 +112,8 @@ if (dtsFiles.length === 0 || jsFiles.length === 0 || tsFiles.length === 0) {
 }
 
 for (const f of dtsFiles) {
-  for (const lit of scanStringLiterals(readFileSync(f, "utf8"))) {
+  const text = readFileSync(f, "utf8")
+  for (const lit of scanStringLiterals(text)) {
     if ((lit.startsWith("./") || lit.startsWith("../")) && lit.endsWith(".ts") && !lit.endsWith(".d.ts")) {
       throw new Error(`Relative .ts specifier found in ${f}: ${lit}`)
     }
@@ -120,6 +121,14 @@ for (const f of dtsFiles) {
       throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
     }
   }
+  if (/\brealms?\b/i.test(text) || /\b(RequestLocal|shareContainer|lazyPort)\b|HyperTS UI/.test(text)) {
+    throw new Error(`Host-specific coupling leaked into public declaration ${f}`)
+  }
+}
+
+const publicIndexDts = readFileSync(join(process.argv[1], "index.d.ts"), "utf8")
+if (/\b(LazyPort|LazyCallerGone|LazyLoadSender|LazyLoadReceiver|startWithHostPort|HostStartOptions|takeTables)\b/.test(publicIndexDts)) {
+  throw new Error("Host-bridge symbols leaked into public dist/index.d.ts")
 }
 
 for (const f of [...jsFiles, ...tsFiles]) {

@@ -22,55 +22,48 @@ const noStop = (): void => undefined
 /** The ports that a start serves: a second start on one of them would take requests from the first. */
 const servedPorts = new WeakSet<LazyPort>()
 
-/** Hook invoker passed by a host multi-realm bridge (`@hyperts/di/internal`) to run shutdown hooks on frozen copies: this file imports nothing from any threads library. */
+/** Hook invoker passed by a host bridge (`@hyperts/di/internal`) to run shutdown hooks on frozen/shared copies: this file imports nothing from any host runtime. */
 export type HookInvoke = (index: number, kind: HookKind, signal: string | undefined) => unknown
 
 /**
- * The container's tables, a closed state. `local`: the instances that `start` made. `shared`: the copies that `shareContainer` froze, read by provider (a table of unknown here, because
- * the type that says they are shared lives in the realms entry) and the shutdown plan that calls them. A share changes the state only when its freeze has succeeded (`Taken.adopt`), so a share that fails leaves `local`.
+ * The container's tables, a closed state. `local`: the instances that `start` made. `shared`: frozen/shared copies adopted via `takeTables` (`@hyperts/di/internal`)
+ * and the rebound shutdown plan that calls them. State transitions only when `Taken.adopt` succeeds, so a failed freeze leaves `local` intact.
  */
 type Tables =
   | { readonly kind: 'local'; readonly created: Created; readonly slotTable: SlotTable; readonly shutdown: ShutdownPlan }
   | { readonly kind: 'shared'; readonly instances: Map<ProviderNode, unknown>; readonly slotTable: SlotTable; readonly shutdown: ShutdownPlan }
 
-const resolveAfterShare = 'Container.resolve was called after shareContainer: a transient provider is made from the live instances, and the container holds only their shared copies. Fix: call resolve before shareContainer.'
-/** A value of the container as the type that the caller names: a function that returns `T`, the one form of `as T` that the native core accepts. */
+const resolveAfterShare = 'Container.resolve was called after the container was frozen/shared: a transient provider requires live container instances. Fix: call resolve before sharing the container.'
+/** Returns a container value typed as `T` in a sync helper. */
 function instanceValue<T>(value: unknown): T {
   return value as T
 }
 
-/** What `takeTables` gives the realms entry: the tokens that name the instances, transactional detach/restore around the freeze, and the way to put the copies in. */
+/** What `takeTables` gives a host bridge (`@hyperts/di/internal`): the tokens that name the instances, transactional detach/restore around freezing, and adopting the frozen copies. */
 export interface Taken {
   /** Each token that a provider offers, with the number of its instance. */
   readonly tokens: readonly { readonly token: Token; readonly index: number }[]
-  /** Detaches all live instances from the container and this handle before freezing, returning them by number so no external alias remains during `freezeGraph`. */
+  /** Detaches all live instances from the container and this handle before freezing, returning them by number so no external alias remains. */
   detach(): Map<number, Instance>
-  /** Restores the container back to its live instances if `freezeGraph` throws. */
+  /** Restores the container back to its live instances if freezing throws. */
   restore(live: ReadonlyMap<number, Instance>): void
-  /** The freeze succeeded. The copies, by number: the container reads and closes them from now on, and keeps no original. `invoke` calls a shutdown hook on the copy of a number. */
+  /** Freezing succeeded. The copies, by number: the container reads and closes them from now on, and keeps no original. `invoke` calls a shutdown hook on the copy of a number. */
   adopt(frozen: ReadonlyMap<number, Instance>, invoke: HookInvoke): void
 }
 
 const takeHandlers = new WeakMap<Container, () => Taken>()
 
 /**
- * The first step of `shareContainer`: checks that the container can be shared, numbers its instances and rebuilds its shutdown plan to call them by number. Throws by name before
- * anything changes: the container was shared, a lazy module is loaded, or a provider asks for `LazyModuleLoader`.
+ * Host bridge (`@hyperts/di/internal`): checks that the container can be frozen/shared, numbers its instances, and rebuilds its shutdown plan to call them by number.
+ * Throws before anything changes if the container was already shared, a lazy module is loaded, or a provider injects `LazyModuleLoader`.
  */
 export function takeTables(container: Container): Taken {
   const fn = takeHandlers.get(container)
-  if (fn === undefined) throw new TypeError('shareContainer was given a container that start() did not make.')
+  if (fn === undefined) throw new TypeError('takeTables was given a container that start() did not make.')
   return fn()
 }
 
 export interface StartOptions {
-  /**
-   * Sends every lazy load to the main realm on this channel: the loader that the providers ask for holds only its send end, and the lazy state stays here, served
-   * from the receive end, so the loader can be shared with other realms. Without it the loader holds the lazy state, with no channel. A host port (`@hyperts/di/internal`)
-   * is closed by `Container.close` after the shutdown hooks, and by a start whose hooks fail; the owner closes it after any other failed start.
-   * A port serves one start: a second start on it is refused by name.
-   */
-  readonly loads?: LazyPort | undefined
   /**
    * Tokens whose value the caller gives at each `Container.resolve` call (a transient class that asks for one passes the graph check). No other provider can ask for them: the
    * start fails by name when one does.
@@ -86,7 +79,16 @@ export interface StartOptions {
   readonly signal?: AbortSignalLike | undefined
 }
 
-/** Structural subset of the standard `AbortSignal` (Web, Node.js, Workers, Deno, Bun, and HyperTS) so `@hyperts/di` needs neither `@types/node` nor `lib.dom`. */
+/** Extended start options for host runtimes (`@hyperts/di/internal`) that route lazy loads over a host port. Typical Node.js and Web callers use `start()` and `StartOptions` directly. */
+export interface HostStartOptions extends StartOptions {
+  /**
+   * Routes lazy loads through this host channel (`@hyperts/di/internal`): each injected `LazyModuleLoader` holds only its send end, while lazy state stays owned by the
+   * container serving the receive end. Closed by `Container.close` after shutdown hooks and by a start whose constructors/hooks fail. A port serves one start.
+   */
+  readonly loads?: LazyPort | undefined
+}
+
+/** Structural subset of the standard `AbortSignal` (Web, Node.js, Workers, Deno, Bun, and native runtimes) so `@hyperts/di` needs neither `@types/node` nor `lib.dom`. */
 export interface AbortSignalLike {
   readonly aborted: boolean
   readonly reason?: unknown
@@ -118,30 +120,42 @@ async function inspectStart(
  * `StartError`. A `StartError` comes after the shutdown hooks ran for the providers that had been made (a difference from NestJS, which runs none after a failed start);
  * what those hooks threw is in its `shutdownFailures`.
  */
-export async function start(root: Parameters<typeof inspectModuleGraph>[0], options: StartOptions = {}): Promise<Container> {
+export function start(root: Parameters<typeof inspectModuleGraph>[0], options: StartOptions = {}): Promise<Container> {
+  return startInternal(root, options, undefined)
+}
+
+/**
+ * Host bridge (`@hyperts/di/internal`): starts a container with an optional host lazy-load port (`HostStartOptions.loads`).
+ * Typical Node.js and Web applications should call `start()` from `@hyperts/di` directly.
+ */
+export function startWithHostPort(root: Parameters<typeof inspectModuleGraph>[0], options: HostStartOptions = {}): Promise<Container> {
+  return startInternal(root, options, options.loads)
+}
+
+async function startInternal(root: Parameters<typeof inspectModuleGraph>[0], options: StartOptions, loads: LazyPort | undefined): Promise<Container> {
   options.signal?.throwIfAborted()
   let loadsAttach: ((scope: LazyScope) => void) | undefined
-  if (options.loads !== undefined) {
-    loadsAttach = portAttach.get(options.loads)
+  if (loads !== undefined) {
+    loadsAttach = portAttach.get(loads)
     if (loadsAttach === undefined) {
-      throw new TypeError('start() was given a loads port that nothing serves: its requests would never be answered. Fix: make the port with a supported host lazyPort.')
+      throw new TypeError('startWithHostPort() was given a loads port that nothing serves: its requests would never be answered. Fix: register the port via portAttach before starting.')
     }
-    if (servedPorts.has(options.loads)) {
-      throw new TypeError('start() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
+    if (servedPorts.has(loads)) {
+      throw new TypeError('startWithHostPort() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
     }
   }
   const scope: LazyScope = {}
   const readiness: Readiness = { ready: false }
-  const loader = new LazyModuleLoader(options.loads === undefined ? { kind: 'scope', scope, bound: undefined } : { kind: 'channel', loads: options.loads.sender, bound: undefined }, readiness)
+  const loader = new LazyModuleLoader(loads === undefined ? { kind: 'scope', scope, bound: undefined } : { kind: 'channel', loads: loads.sender, bound: undefined }, readiness)
   const suppliedTokens = [...new Set(options.supplied ?? [])]
   const { core, inspected, lazy } = await inspectStart(root, loader, suppliedTokens, { lazyChecked: options.lazyChecked === true })
   options.signal?.throwIfAborted()
   // The requests are served from here on, so a hook that loads through the channel is answered; a start that fails refuses them (`scope.refused`).
-  if (options.loads !== undefined && loadsAttach !== undefined) {
-    if (servedPorts.has(options.loads)) {
-      throw new TypeError('start() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
+  if (loads !== undefined && loadsAttach !== undefined) {
+    if (servedPorts.has(loads)) {
+      throw new TypeError('startWithHostPort() was given a loads port that another start already serves, and its requests would go to the wrong container. Fix: make one port for each start.')
     }
-    servedPorts.add(options.loads)
+    servedPorts.add(loads)
     loadsAttach(scope)
   }
   const order = nestModuleOrder(inspected.root)
@@ -287,18 +301,18 @@ export class Container {
     return this.close()
   }
 
-  /** The first step of `shareContainer`: see `takeTables`. */
+  /** Host bridge (`takeTables`): detaches live instances for freezing/sharing and adopts the frozen copies. */
   #take(): Taken {
     const parts = this.#parts
     const local = this.#tables
-    if (local.kind !== 'local') throw new TypeError('shareContainer was given a container that is shared already.')
+    if (local.kind !== 'local') throw new TypeError('takeTables was given a container that is shared already.')
     if ([...parts.lazy.entries.values()].some((entry) => entry.loading !== undefined)) {
-      throw new TypeError(`shareContainer: a lazy module of ${parts.root} is loaded already, and its instances were made before the share. Fix: share before the first lazy load, or load none.`)
+      throw new TypeError(`takeTables: a lazy module of ${parts.root} is loaded already, and its instances were made before sharing. Fix: share before the first lazy load, or load none.`)
     }
     const { lookupNodes, loaderNode } = parts
     for (const provider of lookupNodes) {
       if (loaderNode !== undefined && provider !== loaderNode && provider.resolved.includes(loaderNode)) {
-        throw new TypeError(`shareContainer: ${provider.label} asks for LazyModuleLoader, which holds the lazy state of the main realm and cannot be shared. Fix: do not share this container, or load the lazy modules from the main realm.`)
+        throw new TypeError(`takeTables: ${provider.label} asks for LazyModuleLoader, which holds local lazy state and cannot be shared. Fix: do not share this container, or start with a host port via startWithHostPort().`)
       }
     }
     // The number of each instance, once: an object that two instances hold stays one object in the copy.
@@ -341,7 +355,7 @@ export class Container {
       tokens,
       detach: () => {
         if (state !== 'ready' || liveRef === undefined) {
-          throw new Error('shareContainer: container instances cannot be detached in state ' + state)
+          throw new Error('takeTables: container instances cannot be detached in state ' + state)
         }
         const detached = liveRef
         state = 'detached'
@@ -355,7 +369,7 @@ export class Container {
       },
       restore: (restored) => {
         if (state !== 'detached') {
-          throw new Error('shareContainer: container instances cannot be restored in state ' + state)
+          throw new Error('takeTables: container instances cannot be restored in state ' + state)
         }
         state = 'restored'
         created.instances.clear()
@@ -376,7 +390,7 @@ export class Container {
       },
       adopt: (frozen, run) => {
         if (state !== 'detached') {
-          throw new Error('shareContainer: container instances cannot be adopted in state ' + state)
+          throw new Error('takeTables: container instances cannot be adopted in state ' + state)
         }
         state = 'adopted'
         const instances = new Map<ProviderNode, unknown>()
@@ -385,7 +399,7 @@ export class Container {
         invoke = run
         const sharedSlotTable = buildSlotTable(lookupNodes, instances)
         this.#tables = { kind: 'shared', instances, slotTable: sharedSlotTable, shutdown }
-        // The scope held the originals (`ready`): a port that `lazyPort` made keeps loading on the copies, and any other refuses the later loads by name.
+        // The scope held the originals (`ready`): an attached host port keeps loading on the copies, and any other container refuses later loads by name.
         const sharePort = parts.scope.sharePort
         if (sharePort !== undefined) sharePort(instances, parts.ready)
         else {
