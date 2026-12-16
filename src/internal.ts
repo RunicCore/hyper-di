@@ -1,5 +1,5 @@
 // Internal build-codegen and host-bridge surface (`@hyperts/di/internal`):
-// - Build plugins (for example `@exprtlabs/golem-di` or compiler transforms) emit `bindId`, `diArg`, and `typeIdFor`.
+// - Build plugins (for example `@hyperts/di/golem/*` or compiler transforms) emit `bindId`, `diArg`, and `typeIdFor`.
 // - Optional host-runtime bridges (frozen/shared containers, channel-routed lazy loading) and test harnesses use the zero-dep helpers below; typical Node.js and Web apps never need this entry point.
 export { bindId, diArg, isGlobalModule, keyOfTypeId, moduleMetadataOf, tokenName, typeIdFor } from './declarations.ts'
 export { buildProviderLookup, lookupNodesOf, sharedTokens } from './create.ts'

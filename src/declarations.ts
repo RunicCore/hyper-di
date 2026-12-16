@@ -156,7 +156,7 @@ export function diArg<T>(args: readonly unknown[], index: number): T {
 export function bind<T = never>(cls: new (...args: never[]) => NoInfer<T>): ClassBinding
 export function bind(cls: Function): ClassBinding {
   throw new TypeError(
-    `bind<T>(${tokenName(cls)}) ran without a compile-time DI build transform: the build plugin rewrites each direct call of bind with a named type, and this call was not rewritten. Fix: enable your DI build plugin (for example @exprtlabs/golem-di), or for a class, symbol, or string token (an interface has no run-time value), write { provide: TOKEN, useClass: ${tokenName(cls)} }.`,
+    `bind<T>(${tokenName(cls)}) ran without a compile-time DI build transform: the build plugin rewrites each direct call of bind with a named type, and this call was not rewritten. Fix: enable your DI build plugin (for example @hyperts/di's built-in Golem plugin), or for a class, symbol, or string token (an interface has no run-time value), write { provide: TOKEN, useClass: ${tokenName(cls)} }.`,
   )
 }
 
