@@ -180,7 +180,7 @@ for (const f of [...jsFiles, join(process.argv[3], "README.md"), join(process.ar
   }
 }
 
-for (const f of [...jsFiles.filter((p) => p.includes("/golem/")), join(process.argv[3], "README.md"), join(process.argv[3], "API.md")]) {
+for (const f of [...jsFiles, ...tsFiles, join(process.argv[3], "README.md"), join(process.argv[3], "API.md")]) {
   const text = readFileSync(f, "utf8")
   if (text.includes("@exprtlabs/golem-di")) {
     throw new Error(`Stale @exprtlabs/golem-di reference leaked into ${f}`)
