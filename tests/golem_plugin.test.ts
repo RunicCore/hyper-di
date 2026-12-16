@@ -1167,3 +1167,271 @@ export async function boot(): Promise<string> {
   const output: unknown = await mod.boot();
   assert.equal(output, 'Hello, golem!');
 });
+
+test('generic base classes and multi-hop inherited implements substitute concrete TypeId keys and skip unbound TypeParameters', (t) => {
+  const root = diProject(t, {
+    'models.ts': `export interface User { readonly id: string; }
+export interface Order { readonly id: string; }
+`,
+    'repos.ts': `import { Injectable, bind } from '@hyperts/di';
+import type { Order, User } from './models.js';
+
+export interface IReadRepo<U> { findOne(): U; }
+export interface IRepo<T> extends IReadRepo<T> { find(): T; }
+
+@Injectable()
+export abstract class BaseRepo<T> implements IRepo<T> {
+  abstract findOne(): T;
+  abstract find(): T;
+}
+
+export abstract class AuditedRepo<T> extends BaseRepo<T> {}
+
+@Injectable()
+export class PgUserRepo extends AuditedRepo<User> {
+  findOne(): User { return { id: 'u1' }; }
+  find(): User { return { id: 'u1' }; }
+}
+
+@Injectable()
+export class PgOrderRepo extends BaseRepo<Order> {
+  findOne(): Order { return { id: 'o1' }; }
+  find(): Order { return { id: 'o1' }; }
+}
+
+export const userBinding = bind<IRepo<User>>(PgUserRepo);
+`,
+  });
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'repos.ts');
+
+  // Abstract generic base must NOT emit unbound IRepo<T> / IReadRepo<T>
+  const baseLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(BaseRepo,')) ?? '';
+  assert.ok(baseLine.length > 0 && !baseLine.includes('<T>'), baseLine);
+
+  // Multi-hop concrete PgUserRepo must emit substituted concrete keys for BaseRepo<User>, AuditedRepo<User>, IRepo<User>, IReadRepo<User>
+  const userLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(PgUserRepo,')) ?? '';
+  assert.ok(userLine.includes('src/repos.ts:AuditedRepo<src/models.ts:User>'), userLine);
+  assert.ok(userLine.includes('src/repos.ts:BaseRepo<src/models.ts:User>'), userLine);
+  assert.ok(userLine.includes('src/repos.ts:IRepo<src/models.ts:User>'), userLine);
+  assert.ok(userLine.includes('src/repos.ts:IReadRepo<src/models.ts:User>'), userLine);
+  assert.ok(!userLine.includes('<T>'), userLine);
+
+  // Sibling PgOrderRepo must emit Order keys, never colliding with User or <T>
+  const orderLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(PgOrderRepo,')) ?? '';
+  assert.ok(orderLine.includes('src/repos.ts:BaseRepo<src/models.ts:Order>'), orderLine);
+  assert.ok(orderLine.includes('src/repos.ts:IRepo<src/models.ts:Order>'), orderLine);
+  assert.ok(!orderLine.includes('<T>'), orderLine);
+});
+
+test('external package subpath exports, unexported export-type .d.ts classes, and workspace source packages resolve cleanly', (t) => {
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'hyper-di-ext-pkg-'));
+  t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+
+  // External workspace package outside root with source .ts file (not a .d.ts and not under node_modules)
+  writeFile(outer, 'packages/shared/package.json', JSON.stringify({
+    name: '@acme/shared',
+    version: '1.0.0',
+    type: 'module',
+    exports: {
+      './logger': {
+        source: './src/logger.ts',
+        types: './src/logger.ts',
+        default: './dist/logger.js',
+      },
+    },
+  }));
+  writeFile(outer, 'packages/shared/src/logger.ts', 'export class SharedLogger {}\n');
+
+  const root = diProject(t, {
+    'aliases.ts': `import type { JwtVerifier } from '@acme/sdk/auth';
+import type { SharedLogger } from '@acme/shared/logger';
+export type VerifierAlias = JwtVerifier;
+export type LoggerAlias = SharedLogger;
+`,
+    'consumer.ts': `import { Injectable } from '@hyperts/di';
+import type { SecretConn } from '@acme/sealed';
+import type { LoggerAlias, VerifierAlias } from './aliases.js';
+
+@Injectable()
+export class Consumer {
+  constructor(
+    readonly verifier: VerifierAlias,
+    readonly secret: SecretConn,
+    readonly logger: LoggerAlias,
+  ) {}
+}
+`,
+  });
+
+  // Package exporting JwtVerifier strictly under ./auth subpath
+  writeFile(root, 'node_modules/@acme/sdk/package.json', JSON.stringify({
+    name: '@acme/sdk',
+    version: '1.0.0',
+    type: 'module',
+    exports: {
+      './auth': { types: './dist/auth.d.ts', default: './dist/auth.js' },
+    },
+  }));
+  writeFile(root, 'node_modules/@acme/sdk/dist/auth.d.ts', 'export declare class JwtVerifier {}\n');
+
+  // Package with unexported internal dist/secret.d.ts exposed only via `export type`
+  writeFile(root, 'node_modules/@acme/sealed/package.json', JSON.stringify({
+    name: '@acme/sealed',
+    version: '1.0.0',
+    type: 'module',
+    exports: {
+      '.': { types: './dist/index.d.ts', default: './dist/index.js' },
+    },
+  }));
+  writeFile(root, 'node_modules/@acme/sealed/dist/secret.d.ts', 'export declare class SecretConn {}\n');
+  writeFile(root, 'node_modules/@acme/sealed/dist/index.d.ts', "export type { SecretConn } from './secret.js';\n");
+
+  symlinkDir(path.join(root, 'node_modules/@acme/shared'), path.join(outer, 'packages/shared'));
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'consumer.ts');
+
+  // 1) Subpath export resolves to '@acme/sdk/auth', NEVER bare '@acme/sdk'
+  assert.ok(code.includes("from '@acme/sdk/auth'"), code);
+  assert.ok(!code.includes("from '@acme/sdk'"), code);
+
+  // 2) Unexported dist/secret.d.ts behind `export type` falls back to typeIdFor, NEVER emits broken import from '@acme/sealed'
+  assert.ok(code.includes('__golem_typeIdFor("@acme/sealed/secret:SecretConn")'), code);
+  assert.ok(!code.includes('__golem_SecretConn'), code);
+
+  // 3) Symlinked workspace source package outside root resolves to '@acme/shared/logger', NEVER escaping '../../../'
+  assert.ok(code.includes("from '@acme/shared/logger'"), code);
+  assert.ok(!code.includes('../../../'), code);
+});
+
+test('RUNDI1001 catches computed string lifecycle methods, callable hook properties, and undecorated base hooks', (t) => {
+  const root = diProject(t, {
+    'src/hooks.ts': `import { Injectable, type OnModuleInit } from '@hyperts/di';
+
+@Injectable()
+export class ComputedBad {
+  ['onModuleInit'](): void {}
+}
+
+@Injectable()
+export class ArrowPropBad {
+  onModuleInit = (): void => {};
+}
+
+export class PlainBase {
+  onModuleInit(): void {}
+}
+
+@Injectable()
+export class SubOfPlainBad extends PlainBase {}
+
+@Injectable()
+export class ComputedGood implements OnModuleInit {
+  ['onModuleInit'](): void {}
+}
+`,
+  });
+
+  const result = scanDi(root);
+  const codes = result.diagnostics.map((d) => `${d.code}:${d.message}`);
+  assert.equal(result.diagnostics.length, 3, codes.join('\n'));
+  assert.ok(codes.some((c) => c.includes('RUNDI1001') && c.includes('"ComputedBad"')), codes.join('\n'));
+  assert.ok(codes.some((c) => c.includes('RUNDI1001') && c.includes('"ArrowPropBad"')), codes.join('\n'));
+  assert.ok(codes.some((c) => c.includes('RUNDI1001') && c.includes('"SubOfPlainBad"')), codes.join('\n'));
+
+  const code = rewritten(root, result, 'src/hooks.ts');
+  const goodLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(ComputedGood,')) ?? '';
+  assert.ok(goodLine.includes('hooks: ["onModuleInit"]'), goodLine);
+});
+
+test('forward-referenced class inside sibling namespace initializes namespace before describeClass', (t) => {
+  const root = diProject(t, {
+    'src/ns-forward.ts': `import { Injectable } from '@hyperts/di';
+
+@Injectable()
+export class Consumer {
+  constructor(readonly svc: LaterNs.InnerService) {}
+}
+
+export namespace LaterNs {
+  @Injectable()
+  export class InnerService {}
+}
+`,
+  });
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'src/ns-forward.ts');
+  const nsEnd = code.indexOf('export namespace LaterNs');
+  const descConsumer = code.indexOf('__golem_describeClass(Consumer, { params: [LaterNs.InnerService]');
+  assert.ok(nsEnd >= 0 && descConsumer > nsEnd, code);
+});
+
+test('export { type as MyRepo } runtime class re-export is not misclassified as type-only, and bind rejects lib.*.d.ts and unbound TypeParameters', (t) => {
+  const root = diProject(t, {
+    'src/type-named.ts': `export class type {}
+`,
+    'src/barrel.ts': `export { type as MyRepo } from './type-named.js';
+`,
+    'src/use.ts': `import { Injectable, bind } from '@hyperts/di';
+import { MyRepo } from './barrel.js';
+
+export interface IRepo<T> { get(): T; }
+
+@Injectable()
+export class Consumer {
+  constructor(readonly repo: MyRepo) {}
+}
+
+@Injectable()
+export class MyDisposable implements Disposable {
+  [Symbol.dispose](): void {}
+}
+
+export const badLibBind = bind<Disposable>(MyDisposable);
+export function badGenericBind<T>(C: new () => IRepo<T>): unknown {
+  return bind<IRepo<T>>(C);
+}
+`,
+  });
+
+  const result = scanDi(root);
+  const rundi1004 = result.diagnostics.filter((d) => d.code === 'RUNDI1004');
+  assert.equal(rundi1004.length, 2, result.diagnostics.map((d) => `${d.code}:${d.message}`).join('\n'));
+
+  const code = rewritten(root, result, 'src/use.ts');
+  // `MyRepo` must stay direct class-value reference without bypassing barrel
+  assert.ok(code.includes('__golem_describeClass(Consumer, { params: [MyRepo],'), code);
+});
+
+test('manual describeClass calls are skipped and re-scanning rewritten output is idempotent', (t) => {
+  const root = diProject(t, {
+    'src/manual.ts': `import { Injectable, describeClass } from '@hyperts/di';
+
+@Injectable()
+export class ManualSvc {}
+describeClass(ManualSvc, { params: [] });
+
+@Injectable()
+export class AutoSvc {}
+`,
+  });
+
+  const first = scanDi(root);
+  assert.deepEqual(first.diagnostics, []);
+  const firstCode = rewritten(root, first, 'src/manual.ts');
+  assert.ok(!firstCode.includes('__golem_describeClass(ManualSvc,'), firstCode);
+  assert.ok(firstCode.includes('__golem_describeClass(AutoSvc,'), firstCode);
+
+  // Re-scanning the already-rewritten file must emit zero duplicate describeClass calls
+  writeFile(root, 'src/manual.ts', firstCode);
+  const second = scanDi(root);
+  assert.deepEqual(second.diagnostics, []);
+  const secondCode = rewritten(root, second, 'src/manual.ts');
+  assert.equal((secondCode.match(/__golem_describeClass\(AutoSvc,/g) ?? []).length, 1, secondCode);
+});

@@ -71,12 +71,25 @@ export const CODE_MODULE_CTOR_PARAMS = 'RUNDI1003';
 export const CODE_INVALID_BIND_TYPE = 'RUNDI1004';
 export const CODE_ANONYMOUS_CLASS = 'RUNDI1005';
 
-interface OwningPackageInfo {
+export interface OwningPackageInfo {
   readonly name: string;
   readonly root: string;
+  readonly exports?: unknown;
+  readonly main?: string;
+  readonly module?: string;
+  readonly types?: string;
 }
 
-const owningPackageCache = new Map<string, OwningPackageInfo | undefined>();
+const owningPackageCaches = new WeakMap<ts.TypeChecker, Map<string, OwningPackageInfo | undefined>>();
+
+function packageCacheFor(checker: ts.TypeChecker): Map<string, OwningPackageInfo | undefined> {
+  let cache = owningPackageCaches.get(checker);
+  if (cache === undefined) {
+    cache = new Map();
+    owningPackageCaches.set(checker, cache);
+  }
+  return cache;
+}
 
 function matchesDiPackage(source: string | undefined): boolean {
   if (source === undefined) return false;
@@ -94,16 +107,17 @@ function importedModuleSpecifierOf(ts: TypeScript, declaration: ts.Declaration):
   return undefined;
 }
 
-/** Walks upward from `fileName`'s directory to the nearest `package.json` with a string `name`, cached by directory. */
-export function owningPackageInfo(fileName: string): OwningPackageInfo | undefined {
+/** Walks upward from `fileName`'s directory to the nearest `package.json` with a string `name`, scoped per `TypeChecker`. */
+export function owningPackageInfo(checker: ts.TypeChecker, fileName: string): OwningPackageInfo | undefined {
+  const cache = packageCacheFor(checker);
   const startDir = path.dirname(fileName);
-  if (owningPackageCache.has(startDir)) return owningPackageCache.get(startDir);
+  if (cache.has(startDir)) return cache.get(startDir);
   const visited: string[] = [];
   let dir = startDir;
   let found: OwningPackageInfo | undefined;
   for (;;) {
-    if (owningPackageCache.has(dir)) {
-      found = owningPackageCache.get(dir);
+    if (cache.has(dir)) {
+      found = cache.get(dir);
       break;
     }
     visited.push(dir);
@@ -112,7 +126,19 @@ export function owningPackageInfo(fileName: string): OwningPackageInfo | undefin
       try {
         const parsed: unknown = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
         if (parsed !== null && typeof parsed === 'object' && 'name' in parsed && typeof parsed.name === 'string') {
-          found = { name: parsed.name, root: dir };
+          const record = parsed as Record<string, unknown>;
+          found = {
+            name: parsed.name,
+            root: dir,
+            ...('exports' in record ? { exports: record.exports } : {}),
+            ...(typeof record.main === 'string' ? { main: record.main } : {}),
+            ...(typeof record.module === 'string' ? { module: record.module } : {}),
+            ...(typeof record.types === 'string'
+              ? { types: record.types }
+              : typeof record.typings === 'string'
+                ? { types: record.typings }
+                : {}),
+          };
           break;
         }
       } catch {
@@ -123,7 +149,7 @@ export function owningPackageInfo(fileName: string): OwningPackageInfo | undefin
     if (parent === dir) break;
     dir = parent;
   }
-  for (const d of visited) owningPackageCache.set(d, found);
+  for (const d of visited) cache.set(d, found);
   return found;
 }
 
@@ -136,7 +162,7 @@ function isSymbolFromDiPackage(scope: DiScope, symbol: ts.Symbol): boolean {
   ];
   for (const declaration of declarations) {
     if (matchesDiPackage(importedModuleSpecifierOf(scope.ts, declaration))) return true;
-    if (matchesDiPackage(owningPackageInfo(declaration.getSourceFile().fileName)?.name)) return true;
+    if (matchesDiPackage(owningPackageInfo(scope.checker, declaration.getSourceFile().fileName)?.name)) return true;
   }
   return false;
 }
@@ -259,10 +285,33 @@ export function findConstructorParamCount(ts: TypeScript, cls: ts.ClassLikeDecla
   return undefined;
 }
 
-/** Static string name of a method declaration, or undefined for computed/numeric names. */
-export function staticMethodName(ts: TypeScript, method: ts.MethodDeclaration): string | undefined {
-  if (ts.isIdentifier(method.name) || ts.isStringLiteralLike(method.name)) {
-    return method.name.text;
+/** Static string name of a class member property name, unwrapping computed string literal keys (`['onModuleInit']`). */
+export function staticMemberName(ts: TypeScript, name: ts.PropertyName): string | undefined {
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
+    return name.text;
+  }
+  if (ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression)) {
+    return name.expression.text;
   }
   return undefined;
+}
+
+/** Whether a non-static class member defines a callable lifecycle hook (method, callable property, or callable getter). */
+export function isCallableMember(scope: DiScope, member: ts.Node): member is ts.MethodDeclaration | ts.PropertyDeclaration | ts.GetAccessorDeclaration {
+  const { ts, checker } = scope;
+  if (hasStaticModifier(ts, member)) return false;
+  if (ts.isMethodDeclaration(member)) {
+    return hasBlockBody(ts, member);
+  }
+  if (ts.isPropertyDeclaration(member)) {
+    const hasFunctionInit = ts.forEachChild(
+      member,
+      (child) => (ts.isArrowFunction(child) || ts.isFunctionExpression(child) ? true : undefined),
+    ) === true;
+    return hasFunctionInit || checker.getTypeAtLocation(member).getCallSignatures().length > 0;
+  }
+  if (ts.isGetAccessorDeclaration(member)) {
+    return hasBlockBody(ts, member) && checker.getTypeAtLocation(member).getCallSignatures().length > 0;
+  }
+  return false;
 }

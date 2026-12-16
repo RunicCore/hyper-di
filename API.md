@@ -69,12 +69,15 @@ Optional low-level entry point for compile-time DI build plugins and custom host
 
 Optional Node.js build-time plugin loaded by `@exprtlabs/golem` (`>=1.2.0 <2`, optional peer dependency) via the `"golem"` manifest in `package.json`. Runtime consumers never import these subpaths.
 
+- **Package discovery requirement:** List `@hyperts/di` as a direct dependency (`dependencies`, `devDependencies`, or `optionalDependencies`) in your project's `package.json` so Golem's package registry discovers its manifest automatically.
 - **Subpath exports:**
   - `@hyperts/di/golem/plan` — Exports `plan` (`GolemPlanEntry`) validating the `di` block in `golem.yaml`.
   - `@hyperts/di/golem/extension` — Exports `extension` (`GolemExtension`) providing the compile-time DI rewrite participant.
-- **`golem.yaml` configuration:**
+- **`golem.yaml` configuration** (pair `di:` with at least one generator job block such as `model:` or `ts-openapi:`, as Golem 1.2 requires at least one configured generator job):
   ```yaml
   version: 1
+  model:
+    sources: ["src/**/*.model.ts"]
   di:
     extensions:
       hyperts: {}

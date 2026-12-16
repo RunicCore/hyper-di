@@ -63,11 +63,17 @@ console.log(container.getClass(AppService).run())
 
 ## Compile-Time DI with Golem (Optional)
 
-`@hyperts/di` ships a built-in, optional Golem plugin (`@exprtlabs/golem` is an optional peer dependency; the runtime stays 100% zero-dependency and universal). When `@exprtlabs/golem` is installed, Golem auto-discovers the `di` block from `@hyperts/di`'s package manifest:
+`@hyperts/di` ships a built-in, optional Golem plugin (`@exprtlabs/golem` is an optional peer dependency; the runtime stays 100% zero-dependency and universal).
+
+**Requirements for Golem auto-discovery:**
+1. List `@hyperts/di` directly in your application's `package.json` (`dependencies`, `devDependencies`, or `optionalDependencies`) — Golem only scans direct package dependencies (even if `@hyperts/di` is also installed transitively via another framework package).
+2. Pair the `di` block with at least one Golem generator block (such as `model:` or `ts-openapi:`) in `golem.yaml`, as `@exprtlabs/golem` 1.2 requires at least one generator job:
 
 ```yaml
 # golem.yaml
 version: 1
+model:
+  sources: ["src/**/*.model.ts"]
 di:
   extensions:
     hyperts: {}

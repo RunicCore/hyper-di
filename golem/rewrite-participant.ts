@@ -24,14 +24,13 @@ import {
   findDiDecorator,
   findExplicitConstructor,
   hasAbstractModifier,
-  hasBlockBody,
   hasDeclareModifier,
-  hasStaticModifier,
+  isCallableMember,
   isDiBindCall,
   isDiBindCallee,
   isDiDescribeClassCall,
   matchLifecycleMethod,
-  staticMethodName,
+  staticMemberName,
   type DiScope,
   type LifecycleMethodName,
 } from './di-symbols.ts';
@@ -146,7 +145,10 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     if (existing !== undefined) return existing;
     const map = new Map<string, number>();
     container.statements.forEach((statement, index) => {
-      if (ts.isClassDeclaration(statement) && !hasDeclareModifier(ts, statement) && statement.name !== undefined) {
+      if (hasDeclareModifier(ts, statement)) return;
+      if (ts.isClassDeclaration(statement) && statement.name !== undefined) {
+        map.set(statement.name.text, index);
+      } else if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)) {
         map.set(statement.name.text, index);
       }
     });
@@ -200,17 +202,20 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     if (className !== undefined && hasManualDescribeClassCall(scope, cls.parent, className)) return;
     if (!hierarchy.isDiTarget) return;
 
-    // Collect lifecycle hook methods declared directly on `cls` and validate RUNDI1001.
+    // Collect callable lifecycle hook members declared directly on `cls` (methods, computed string keys, callable
+    // properties/getters) and validate RUNDI1001, plus check inherited hooks from undecorated superclasses.
     const declaredHooks: LifecycleMethodName[] = [];
     const seenHooks = new Set<LifecycleMethodName>();
+    const reportedMissingHooks = new Set<LifecycleMethodName>();
     for (const member of cls.members) {
-      if (!ts.isMethodDeclaration(member) || !hasBlockBody(ts, member) || hasStaticModifier(ts, member)) continue;
-      const methodName = staticMethodName(ts, member);
-      if (methodName === undefined) continue;
-      const lifecycle = matchLifecycleMethod(methodName);
+      if (!isCallableMember(scope, member)) continue;
+      const memberName = staticMemberName(ts, member.name);
+      if (memberName === undefined) continue;
+      const lifecycle = matchLifecycleMethod(memberName);
       if (lifecycle === undefined) continue;
 
       if (!hierarchy.lifecycleInterfaces.has(lifecycle.interfaceName)) {
+        reportedMissingHooks.add(lifecycle.methodName);
         diagnostics.push(
           core.locate(
             member,
@@ -224,6 +229,31 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
       if (!seenHooks.has(lifecycle.methodName)) {
         seenHooks.add(lifecycle.methodName);
         declaredHooks.push(lifecycle.methodName);
+      }
+    }
+
+    for (const ancestor of hierarchy.undecoratedAncestors) {
+      for (const member of ancestor.members) {
+        if (!isCallableMember(scope, member)) continue;
+        const memberName = staticMemberName(ts, member.name);
+        if (memberName === undefined) continue;
+        const lifecycle = matchLifecycleMethod(memberName);
+        if (lifecycle === undefined) continue;
+        if (!hierarchy.lifecycleInterfaces.has(lifecycle.interfaceName) && !reportedMissingHooks.has(lifecycle.methodName)) {
+          reportedMissingHooks.add(lifecycle.methodName);
+          diagnostics.push(
+            core.locate(
+              cls,
+              CODE_LIFECYCLE_WITHOUT_IMPLEMENTS,
+              `Class "${displayName}" inherits lifecycle hook "${lifecycle.methodName}()" from undecorated base class without implementing "${lifecycle.interfaceName}". Add "implements ${lifecycle.interfaceName}" to "${displayName}" or the base class.`,
+              GolemDiagnosticSeverity.Error,
+            ),
+          );
+        }
+        if (!seenHooks.has(lifecycle.methodName)) {
+          seenHooks.add(lifecycle.methodName);
+          declaredHooks.push(lifecycle.methodName);
+        }
       }
     }
 

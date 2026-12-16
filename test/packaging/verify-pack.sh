@@ -180,6 +180,13 @@ for (const f of [...jsFiles, join(process.argv[3], "README.md"), join(process.ar
   }
 }
 
+for (const f of [...jsFiles.filter((p) => p.includes("/golem/")), join(process.argv[3], "README.md"), join(process.argv[3], "API.md")]) {
+  const text = readFileSync(f, "utf8")
+  if (text.includes("@exprtlabs/golem-di")) {
+    throw new Error(`Stale @exprtlabs/golem-di reference leaked into ${f}`)
+  }
+}
+
 console.log(`Checked ${dtsFiles.length} .d.ts (${runtimeDtsFiles.length} runtime), ${jsFiles.length} .js (${runtimeJsFiles.length} runtime), and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 runtime node:/@hyperts/threads/#/@exprtlabs/golem imports`)
 ' "$PKG_DIR/dist" "$PKG_DIR/src" "$PKG_DIR"
 
@@ -233,6 +240,58 @@ assert.deepEqual(manifest.golem, {
 })
 console.log("Golem plugin manifest and subpath export resolution check passed")
 ' "$CONSUMER_DIR" "$PKG_DIR"
+
+# Verify packed Golem plugin ESM import() and .d.ts type-check in a separate plugin-consumer dir with @exprtlabs/golem linked
+if [ -d "$ROOT_DIR/node_modules/@exprtlabs/golem" ] && [ -x "$ROOT_DIR/node_modules/.bin/tsc" ]; then
+  PLUGIN_CONSUMER_DIR="$TMP_DIR/plugin-consumer"
+  mkdir -p "$PLUGIN_CONSUMER_DIR/node_modules/@hyperts" "$PLUGIN_CONSUMER_DIR/node_modules/@exprtlabs"
+  cp -R "$PKG_DIR" "$PLUGIN_CONSUMER_DIR/node_modules/@hyperts/di"
+  ln -s "$ROOT_DIR/node_modules/@exprtlabs/golem" "$PLUGIN_CONSUMER_DIR/node_modules/@exprtlabs/golem"
+  if [ -d "$ROOT_DIR/node_modules/@types" ]; then
+    ln -s "$ROOT_DIR/node_modules/@types" "$PLUGIN_CONSUMER_DIR/node_modules/@types"
+  fi
+  cat > "$PLUGIN_CONSUMER_DIR/package.json" <<'EOF'
+{
+  "name": "hyper-di-plugin-consumer",
+  "private": true,
+  "type": "module"
+}
+EOF
+  cat > "$PLUGIN_CONSUMER_DIR/check-plugin.ts" <<'EOF'
+import { plan } from "@hyperts/di/golem/plan"
+import { extension } from "@hyperts/di/golem/extension"
+import type { GolemExtension, GolemPlanEntry } from "@exprtlabs/golem/generator-api"
+
+export const checkedPlan: GolemPlanEntry = plan
+export const checkedExtension: GolemExtension = extension
+EOF
+  cat > "$PLUGIN_CONSUMER_DIR/tsconfig.json" <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["check-plugin.ts"]
+}
+EOF
+  "$ROOT_DIR/node_modules/.bin/tsc" -p "$PLUGIN_CONSUMER_DIR/tsconfig.json"
+  (
+    cd "$PLUGIN_CONSUMER_DIR"
+    node -e '
+import assert from "node:assert/strict"
+import { plan } from "@hyperts/di/golem/plan"
+import { extension } from "@hyperts/di/golem/extension"
+
+assert.equal(typeof plan.declare, "function")
+assert.equal(typeof extension.rewrite, "function")
+console.log("Packed Golem plugin ESM import() and .d.ts type-check passed")
+'
+  )
+fi
 
 (
   cd "$CONSUMER_DIR"
