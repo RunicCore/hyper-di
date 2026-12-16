@@ -56,10 +56,30 @@ console.log(container.getClass(AppService).run())
 
 - **Fail before construction:** `checkModuleGraph` and `checkStart` validate missing providers, ambiguous tokens, module/provider cycles, and invalid scopes before running a single constructor or opening a single socket.
 - **O(1) lookups:** `Container` and `ModuleRef` resolve singletons via a prebuilt dense `SlotTable` and transient providers via a prebuilt `ProviderLookup` (including generic `TypeId` base-class fallback).
-- **Zero `reflect-metadata`:** Uses explicit `describeClass(...)` or compile-time DI build rewrites (for example `@exprtlabs/golem-di`).
+- **Zero `reflect-metadata`:** Uses explicit `describeClass(...)` or `@hyperts/di`'s built-in optional Golem compile-time DI plugin.
 - **Stage 3 & legacy decorators:** `Module`, `Global`, and `Injectable` support both legacy `experimentalDecorators` and TC39 Stage 3 class decorators.
 - **Explicit disposal & cancellation:** `Container` implements `[Symbol.asyncDispose]()`, and `start()` / `checkStart()` accept `{ signal?: AbortSignalLike }`.
 - **Strict scope rules:** `Scope.DEFAULT` (singleton) and `Scope.TRANSIENT` are supported; `Scope.REQUEST` and transient controllers are consistently refused.
+
+## Compile-Time DI with Golem (Optional)
+
+`@hyperts/di` ships a built-in, optional Golem plugin (`@exprtlabs/golem` is an optional peer dependency; the runtime stays 100% zero-dependency and universal).
+
+**Requirements for Golem auto-discovery:**
+1. List `@hyperts/di` directly in your application's `package.json` (`dependencies`, `devDependencies`, or `optionalDependencies`) — Golem only scans direct package dependencies (even if `@hyperts/di` is also installed transitively via another framework package).
+2. Pair the `di` block with at least one Golem generator block (such as `model:` or `ts-openapi:`) in `golem.yaml`, as `@exprtlabs/golem` 1.2 requires at least one generator job:
+
+```yaml
+# golem.yaml
+version: 1
+model:
+  sources: ["src/**/*.model.ts"]
+di:
+  extensions:
+    hyperts: {}
+```
+
+At build time, the plugin automatically emits `describeClass(...)` metadata for `@Injectable()`, `@Controller()`, `@Module()`, and lifecycle-implementing classes, promotes `import type` class bindings used as constructor tokens, rewrites `bind<T>(Impl)` into `bindId(typeIdFor(...), Impl)` (or `{ provide: Class, useClass: Impl }`), and reports compile-time diagnostics (`RUNDI1001`–`RUNDI1005`).
 
 ## Why `Scope.REQUEST` Is Refused (and What to Use Instead)
 

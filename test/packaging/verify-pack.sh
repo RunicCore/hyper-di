@@ -104,8 +104,13 @@ walk(process.argv[1], distFiles)
 const srcFiles = []
 walk(process.argv[2], srcFiles)
 
+const golemPrefix = `${process.argv[1].replace(/\\/g, "/")}/golem/`
+const isGolemFile = (f) => f.replace(/\\/g, "/").startsWith(golemPrefix)
+
 const dtsFiles = distFiles.filter((f) => f.endsWith(".d.ts"))
+const runtimeDtsFiles = dtsFiles.filter((f) => !isGolemFile(f))
 const jsFiles = distFiles.filter((f) => f.endsWith(".js"))
+const runtimeJsFiles = jsFiles.filter((f) => !isGolemFile(f))
 const tsFiles = srcFiles.filter((f) => f.endsWith(".ts"))
 if (dtsFiles.length === 0 || jsFiles.length === 0 || tsFiles.length === 0) {
   throw new Error("Missing .js, .d.ts, or src/*.ts files in unpacked tarball")
@@ -120,12 +125,23 @@ for (const f of dtsFiles) {
     if ((lit.startsWith("./") || lit.startsWith("../")) && lit.endsWith(".ts") && !lit.endsWith(".d.ts")) {
       throw new Error(`Relative .ts specifier found in ${f}: ${lit}`)
     }
-    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads") || lit.startsWith("#")) {
-      throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
-    }
   }
   if (hostJargon.test(text) || hostTerms.test(text)) {
     throw new Error(`Host-specific coupling leaked into public declaration ${f}`)
+  }
+}
+
+for (const f of runtimeDtsFiles) {
+  const text = readFileSync(f, "utf8")
+  for (const lit of scanStringLiterals(text)) {
+    if (
+      lit.startsWith("node:") ||
+      lit.startsWith("@hyperts/threads") ||
+      lit.startsWith("#") ||
+      lit.startsWith("@exprtlabs/golem")
+    ) {
+      throw new Error(`Forbidden host/plugin dependency specifier in ${f}: ${lit}`)
+    }
   }
 }
 
@@ -143,11 +159,16 @@ if (/\bconstructor\(route:/.test(lazyDts)) {
   throw new Error("Internal LazyModuleLoader constructor leaked into dist/lazy.d.ts")
 }
 
-for (const f of [...jsFiles, ...tsFiles]) {
+for (const f of [...runtimeJsFiles, ...tsFiles]) {
   const text = readFileSync(f, "utf8")
   for (const lit of scanStringLiterals(text)) {
-    if (lit.startsWith("node:") || lit.startsWith("@hyperts/threads") || lit.startsWith("#")) {
-      throw new Error(`Forbidden host dependency specifier in ${f}: ${lit}`)
+    if (
+      lit.startsWith("node:") ||
+      lit.startsWith("@hyperts/threads") ||
+      lit.startsWith("#") ||
+      lit.startsWith("@exprtlabs/golem")
+    ) {
+      throw new Error(`Forbidden host/plugin dependency specifier in ${f}: ${lit}`)
     }
   }
 }
@@ -159,14 +180,26 @@ for (const f of [...jsFiles, join(process.argv[3], "README.md"), join(process.ar
   }
 }
 
-console.log(`Checked ${dtsFiles.length} .d.ts, ${jsFiles.length} .js, and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 node:, 0 @hyperts/threads, 0 # imports`)
+for (const f of [...jsFiles.filter((p) => p.includes("/golem/")), join(process.argv[3], "README.md"), join(process.argv[3], "API.md")]) {
+  const text = readFileSync(f, "utf8")
+  if (text.includes("@exprtlabs/golem-di")) {
+    throw new Error(`Stale @exprtlabs/golem-di reference leaked into ${f}`)
+  }
+}
+
+console.log(`Checked ${dtsFiles.length} .d.ts (${runtimeDtsFiles.length} runtime), ${jsFiles.length} .js (${runtimeJsFiles.length} runtime), and ${tsFiles.length} src/*.ts files: 0 relative .ts, 0 runtime node:/@hyperts/threads/#/@exprtlabs/golem imports`)
 ' "$PKG_DIR/dist" "$PKG_DIR/src" "$PKG_DIR"
 
-# (b) Verify required package docs & license are packed and private realms/lazy-port are absent
+# (b) Verify required package docs, license, and built-in Golem plugin files are packed and private files are absent
 test -f "$PKG_DIR/LICENSE"
 test -f "$PKG_DIR/README.md"
 test -f "$PKG_DIR/API.md"
 test -f "$PKG_DIR/src/index.ts"
+test -f "$PKG_DIR/golem-schema.json"
+test -f "$PKG_DIR/dist/golem/plan.js"
+test -f "$PKG_DIR/dist/golem/plan.d.ts"
+test -f "$PKG_DIR/dist/golem/rewrite-participant.js"
+test -f "$PKG_DIR/dist/golem/rewrite-participant.d.ts"
 test ! -e "$PKG_DIR/src/realms.ts"
 test ! -e "$PKG_DIR/src/lazy-port.ts"
 
@@ -178,6 +211,87 @@ cat > "$CONSUMER_DIR/package.json" <<'EOF'
   "type": "module"
 }
 EOF
+
+# Verify Golem plugin manifest and subpath resolution from consumer package.json (without @exprtlabs/golem installed)
+node -e '
+import assert from "node:assert/strict"
+import { readFileSync, realpathSync } from "node:fs"
+import { createRequire } from "node:module"
+import { join } from "node:path"
+
+const consumerPkgJson = join(process.argv[1], "package.json")
+const pkgDir = realpathSync(process.argv[2])
+const req = createRequire(consumerPkgJson)
+
+const resolvedPlan = req.resolve("@hyperts/di/golem/plan")
+const resolvedExt = req.resolve("@hyperts/di/golem/extension")
+assert.equal(resolvedPlan, join(pkgDir, "dist/golem/plan.js"))
+assert.equal(resolvedExt, join(pkgDir, "dist/golem/rewrite-participant.js"))
+
+const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"))
+assert.deepEqual(manifest.golem, {
+  apiVersion: 2,
+  block: "di",
+  plan: "./golem/plan",
+  extensions: {
+    hyperts: "./golem/extension",
+  },
+  schema: "./golem-schema.json",
+})
+console.log("Golem plugin manifest and subpath export resolution check passed")
+' "$CONSUMER_DIR" "$PKG_DIR"
+
+# Verify packed Golem plugin ESM import() and .d.ts type-check in a separate plugin-consumer dir with @exprtlabs/golem linked
+if [ -d "$ROOT_DIR/node_modules/@exprtlabs/golem" ] && [ -x "$ROOT_DIR/node_modules/.bin/tsc" ]; then
+  PLUGIN_CONSUMER_DIR="$TMP_DIR/plugin-consumer"
+  mkdir -p "$PLUGIN_CONSUMER_DIR/node_modules/@hyperts" "$PLUGIN_CONSUMER_DIR/node_modules/@exprtlabs"
+  cp -R "$PKG_DIR" "$PLUGIN_CONSUMER_DIR/node_modules/@hyperts/di"
+  ln -s "$ROOT_DIR/node_modules/@exprtlabs/golem" "$PLUGIN_CONSUMER_DIR/node_modules/@exprtlabs/golem"
+  if [ -d "$ROOT_DIR/node_modules/@types" ]; then
+    ln -s "$ROOT_DIR/node_modules/@types" "$PLUGIN_CONSUMER_DIR/node_modules/@types"
+  fi
+  cat > "$PLUGIN_CONSUMER_DIR/package.json" <<'EOF'
+{
+  "name": "hyper-di-plugin-consumer",
+  "private": true,
+  "type": "module"
+}
+EOF
+  cat > "$PLUGIN_CONSUMER_DIR/check-plugin.ts" <<'EOF'
+import { plan } from "@hyperts/di/golem/plan"
+import { extension } from "@hyperts/di/golem/extension"
+import type { GolemExtension, GolemPlanEntry } from "@exprtlabs/golem/generator-api"
+
+export const checkedPlan: GolemPlanEntry = plan
+export const checkedExtension: GolemExtension = extension
+EOF
+  cat > "$PLUGIN_CONSUMER_DIR/tsconfig.json" <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["check-plugin.ts"]
+}
+EOF
+  "$ROOT_DIR/node_modules/.bin/tsc" -p "$PLUGIN_CONSUMER_DIR/tsconfig.json"
+  (
+    cd "$PLUGIN_CONSUMER_DIR"
+    node -e '
+import assert from "node:assert/strict"
+import { plan } from "@hyperts/di/golem/plan"
+import { extension } from "@hyperts/di/golem/extension"
+
+assert.equal(typeof plan.declare, "function")
+assert.equal(typeof extension.rewrite, "function")
+console.log("Packed Golem plugin ESM import() and .d.ts type-check passed")
+'
+  )
+fi
 
 (
   cd "$CONSUMER_DIR"

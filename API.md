@@ -61,6 +61,30 @@ const lazyModel = await lazyRef.resolveClass(LazyTaskModel, new Map([[RouteProps
 
 Optional low-level entry point for compile-time DI build plugins and custom host runtimes (such as frozen/shared container hosts). Typical Node.js, Deno, Bun, and Web browser applications do not need this entry point.
 
-- Build-time rewrite helpers (for example `@exprtlabs/golem-di` or compiler transforms): `bindId`, `diArg`, `typeIdFor`.
+- Build-time rewrite helpers (used by `@hyperts/di`'s built-in Golem plugin or custom compiler transforms): `bindId`, `diArg`, `typeIdFor`.
 - Host-runtime bridge & read-only metadata helpers: `startWithHostPort`, `takeTables`, `portAttach`, `serveLoads`, `LazyCallerGone`, `moduleMetadataOf`, `isGlobalModule`, `keyOfTypeId`, `tokenName`, `buildProviderLookup`, `lookupNodesOf`, `sharedTokens`, `rebindPlan`, `cleanUpFailedStart`.
 - Exported bridge types: `HostStartOptions`, `LazyPort`, `LazyLoadRequest`, `LazyLoadReply`, `LazyLoadSender`, `LazyLoadReceiver`, `Created`, `Instance`, `ProviderLookup`, `HookKind`, `FinishedLoad`, `KeepLoad`, `LazyEntries`, `LazyScope`, `LoadRefusal`, `ShutdownPlan`, `ModuleOrder`, `HookInvoke`, `Taken`.
+
+## Built-In Golem Plugin (`@hyperts/di/golem/*`)
+
+Optional Node.js build-time plugin loaded by `@exprtlabs/golem` (`>=1.2.0 <2`, optional peer dependency) via the `"golem"` manifest in `package.json`. Runtime consumers never import these subpaths.
+
+- **Package discovery requirement:** List `@hyperts/di` as a direct dependency (`dependencies`, `devDependencies`, or `optionalDependencies`) in your project's `package.json` so Golem's package registry discovers its manifest automatically.
+- **Subpath exports:**
+  - `@hyperts/di/golem/plan` — Exports `plan` (`GolemPlanEntry`) validating the `di` block in `golem.yaml`.
+  - `@hyperts/di/golem/extension` — Exports `extension` (`GolemExtension`) providing the compile-time DI rewrite participant.
+- **`golem.yaml` configuration** (pair `di:` with at least one generator job block such as `model:` or `ts-openapi:`, as Golem 1.2 requires at least one configured generator job):
+  ```yaml
+  version: 1
+  model:
+    sources: ["src/**/*.model.ts"]
+  di:
+    extensions:
+      hyperts: {}
+  ```
+- **Compile-time diagnostics:**
+  - `RUNDI1001` — Class declares a lifecycle hook method (`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`, `beforeApplicationShutdown`, or `onApplicationShutdown`) without implementing its corresponding interface.
+  - `RUNDI1002` — Member injection via `@Inject()` on a property, getter, setter, or method is unsupported (use constructor injection).
+  - `RUNDI1003` — `@Module()` class declares own or inherited constructor parameters.
+  - `RUNDI1004` — Invalid `bind<T>(Impl)` call or type argument (must be a direct call with one non-spread argument and a single named interface, class, or type alias).
+  - `RUNDI1005` — Anonymous `export default class` decorated for DI cannot be registered with `describeClass`.

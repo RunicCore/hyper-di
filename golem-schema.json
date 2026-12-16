@@ -1,0 +1,20 @@
+{
+  "description": "The di block: compile-time dependency injection metadata for @hyperts/di and @runic/core.",
+  "type": "object",
+  "properties": {
+    "extensions": {
+      "description": "The extensions that the block turns on. An entry turns an extension on; an empty entry takes its defaults.",
+      "type": "object",
+      "properties": {
+        "hyperts": {
+          "description": "Compile-time DI rewrite participant for @hyperts/di and @runic/core.",
+          "type": ["object", "null"],
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
