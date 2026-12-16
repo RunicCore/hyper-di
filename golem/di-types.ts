@@ -10,6 +10,7 @@ import {
   findConstructorParamCount,
   findDiDecorator,
   findExplicitConstructor,
+  hasDeclareModifier,
   hasTargetClassDecorator,
   matchLifecycleInterface,
   owningPackageInfo,
@@ -408,8 +409,19 @@ function formatTypeArgument(
   return formatTypeIdKey(scope, effective, sym, subst, seen);
 }
 
-/** A token provided by a DI class (`provides: [...]`). */
+/** A token discovered by pure hierarchy walking before any file-level import mutations occur. */
 export type ProvidedToken =
+  | { readonly kind: 'lifecycle'; readonly hookName: LifecycleInterfaceName }
+  | {
+      readonly kind: 'implemented-class';
+      readonly symbol: ts.Symbol;
+      readonly directHeritageExpr?: ts.Expression;
+      readonly fallbackKey: string;
+    }
+  | { readonly kind: 'type-id'; readonly key: string };
+
+/** A resolved token ready to emit in `provides: [...]`. */
+export type ResolvedProvidedToken =
   | { readonly kind: 'lifecycle'; readonly hookName: LifecycleInterfaceName }
   | { readonly kind: 'class-value'; readonly expression: string }
   | { readonly kind: 'type-id'; readonly key: string };
@@ -442,15 +454,44 @@ function heritageEntityReference(
 }
 
 /**
+ * Resolves a lazy `'implemented-class'` provided token to a runtime class constructor expression
+ * (promoting `import type` or scheduling a deduplicated value import) or falls back to its `TypeId` key.
+ * Must only be called after `hasManualDescribeClassCall`, `isDiTarget`, and anonymous-class guards pass.
+ */
+export function resolveImplementedClassToken(
+  scope: DiScope,
+  anchorNode: ts.Node,
+  token: Extract<ProvidedToken, { readonly kind: 'implemented-class' }>,
+  promoter: ImportTypePromoter,
+  valueImports: ValueImportTracker,
+): Exclude<ResolvedProvidedToken, { readonly kind: 'lifecycle' }> {
+  const { ts, checker } = scope;
+  const directRef = heritageEntityReference(ts, token.directHeritageExpr);
+  let classExpression: string | undefined;
+  if (
+    directRef !== undefined
+    && resolvedSymbolAt(checker, directRef.node) === token.symbol
+    && !hasTypeOnlyExportHopBySegments(ts, checker, directRef.leftmost, directRef.segments)
+  ) {
+    promoter.promoteIdentifier(directRef.leftmost);
+    classExpression = directRef.segments.join('.');
+  } else {
+    classExpression = importClassValueFromDecl(scope, anchorNode, token.symbol, valueImports);
+  }
+  return classExpression !== undefined
+    ? { kind: 'class-value', expression: classExpression }
+    : { kind: 'type-id', key: token.fallbackKey };
+}
+
+/**
  * Walks `cls`, every transitive `extends` superclass, and every `implements` interface
  * (plus its transitive `extends` interfaces), propagating generic type-parameter substitutions
  * and recording cross-file dependencies via `core.readWrittenIn`.
+ * Pure with respect to `ImportTypePromoter` and `ValueImportTracker`.
  */
 export function collectClassHierarchy(
   scope: DiScope,
   cls: ts.ClassDeclaration,
-  promoter: ImportTypePromoter,
-  valueImports: ValueImportTracker,
 ): ClassHierarchyInfo {
   const { ts, checker, core } = scope;
   const visitedClasses = new Set<ts.ClassLikeDeclaration>();
@@ -499,7 +540,6 @@ export function collectClassHierarchy(
   const provides: ProvidedToken[] = [];
   const seenLifecycle = new Set<LifecycleInterfaceName>();
   const seenTypeKeys = new Set<string>();
-  const seenClassExprs = new Set<string>();
   const visitedInterfaceKeys = new Set<string>();
 
   const walkInterface = (
@@ -531,36 +571,23 @@ export function collectClassHierarchy(
       isUserNamedTokenSymbol(ts, resolved, true)
       && !containsUnboundTypeParameter(scope, effectiveType, subst)
     ) {
-      // If a class implements another non-generic accessible class (`class Fake implements RealService`),
-      // emit the runtime class constructor token so it matches `bind<RealService>(Fake)` and `constructor(s: RealService)`.
+      // Defer runtime class-token import resolution for `class Fake implements RealService` until
+      // `visitClass` confirms this class will actually emit a `describeClass(...)` call.
       const isNonGenericClass =
         isClassSymbol(ts, resolved)
         && explicitTypeArguments(ts, checker, effectiveType, resolved).length === 0;
-      let emittedClassToken = false;
       if (isNonGenericClass) {
-        const directRef = directHeritageExpr !== undefined && directHeritageExpr.getSourceFile() === scope.file
-          ? heritageEntityReference(ts, directHeritageExpr)
-          : undefined;
-        let classExpression: string | undefined;
-        if (
-          directRef !== undefined
-          && resolvedSymbolAt(checker, directRef.node) === resolved
-          && !hasTypeOnlyExportHopBySegments(ts, checker, directRef.leftmost, directRef.segments)
-        ) {
-          promoter.promoteIdentifier(directRef.leftmost);
-          classExpression = directRef.segments.join('.');
-        } else {
-          classExpression = importClassValueFromDecl(scope, cls, resolved, valueImports);
-        }
-        if (classExpression !== undefined) {
-          emittedClassToken = true;
-          if (!seenClassExprs.has(classExpression)) {
-            seenClassExprs.add(classExpression);
-            provides.push({ kind: 'class-value', expression: classExpression });
-          }
-        }
-      }
-      if (!emittedClassToken && !seenTypeKeys.has(visitKey)) {
+        const localHeritageExpr =
+          directHeritageExpr !== undefined && directHeritageExpr.getSourceFile() === scope.file
+            ? directHeritageExpr
+            : undefined;
+        provides.push({
+          kind: 'implemented-class',
+          symbol: resolved,
+          ...(localHeritageExpr !== undefined ? { directHeritageExpr: localHeritageExpr } : {}),
+          fallbackKey: visitKey,
+        });
+      } else if (!seenTypeKeys.has(visitKey)) {
         seenTypeKeys.add(visitKey);
         provides.push({ kind: 'type-id', key: visitKey });
       }
@@ -800,26 +827,82 @@ function isExportDeclarationTypeOnly(ts: DiScope['ts'], decl: ts.ExportDeclarati
   return scanner.scan() === ts.SyntaxKind.ExportKeyword && scanner.scan() === ts.SyntaxKind.TypeKeyword;
 }
 
-/** Reserved `@hyperts/di` helper names registered via `core.importName`. */
-const RESERVED_REWRITE_IMPORT_NAMES: ReadonlySet<string> = new Set([
-  'describeClass',
-  'typeIdFor',
-  'bindId',
-  'diArg',
-  'OnModuleInit',
-  'OnApplicationBootstrap',
-  'OnModuleDestroy',
-  'BeforeApplicationShutdown',
-  'OnApplicationShutdown',
-]);
+const LINE_BREAKS = '\r\n\u2028\u2029';
+const JSX_PRAGMA_TAGS = ['@jsxImportSource', '@jsxRuntime', '@jsxFrag', '@jsx'] as const;
+
+function afterLineBreak(text: string, at: number): number | undefined {
+  if (at >= text.length || !LINE_BREAKS.includes(text.charAt(at))) return undefined;
+  return text.startsWith('\r\n', at) ? at + 2 : at + 1;
+}
+
+function directiveEnd(ts: DiScope['ts'], text: string, end: number): number {
+  const trailing = ts.getTrailingCommentRanges(text, end);
+  let at = trailing?.at(-1)?.end ?? end;
+  while (text.charAt(at) === ' ' || text.charAt(at) === '\t') at += 1;
+  return at >= text.length ? at : (afterLineBreak(text, at) ?? end);
+}
+
+function isWordChar(ch: string): boolean {
+  if (ch.length === 0) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function hasJsxPragma(comment: string): boolean {
+  for (const tag of JSX_PRAGMA_TAGS) {
+    let from = 0;
+    for (;;) {
+      const idx = comment.indexOf(tag, from);
+      if (idx === -1) break;
+      if (!isWordChar(comment.charAt(idx + tag.length))) return true;
+      from = idx + tag.length;
+    }
+  }
+  return false;
+}
+
+function isFilePragma(comment: string): boolean {
+  if (comment.startsWith('///') && comment.slice(3).trimStart().startsWith('<')) return true;
+  if (comment.startsWith('//') && comment.slice(2).trimStart().startsWith('@ts-')) return true;
+  return hasJsxPragma(comment);
+}
 
 /**
- * Tracks cross-module class/namespace value imports emitted for one file so two modules exporting
- * the same class name (or matching a `@hyperts/di` helper name) never collide with `RUNM1069` in `core.importName`.
+ * Computes the insertion offset for generated imports: after any leading `#!` shebang,
+ * leading string-literal directive prologue (`'use strict'`, `'use client'`, ...), and
+ * leading file pragmas (`/// <reference ... />`, `// @ts-...`, `@jsx...`).
+ */
+function importInsertOffset(ts: DiScope['ts'], file: ts.SourceFile): number {
+  const { text } = file;
+  let offset = 0;
+  if (text.startsWith('#!')) {
+    let end = 2;
+    while (end < text.length && afterLineBreak(text, end) === undefined) end += 1;
+    offset = afterLineBreak(text, end) ?? text.length;
+  }
+  for (const statement of file.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+    offset = directiveEnd(ts, text, statement.end);
+  }
+  if (offset === 0 || LINE_BREAKS.includes(text.charAt(offset - 1))) {
+    const leading = ts.getLeadingCommentRanges(text, offset === 0 ? 0 : offset - 1) ?? [];
+    const last = leading.filter((range) => isFilePragma(text.slice(range.pos, range.end))).at(-1);
+    if (last !== undefined) {
+      let at = last.end;
+      while (text.charAt(at) === ' ' || text.charAt(at) === '\t') at += 1;
+      offset = afterLineBreak(text, at) ?? last.end;
+    }
+  }
+  return offset;
+}
+
+/**
+ * Tracks cross-module class/namespace value imports emitted for one file using dedicated
+ * `__golem_di_<n>_<name>` aliases inserted at `importInsertOffset`, so user class imports never
+ * collide with Golem Core's `scan.imports` (`RUNM1069`) or disrupt shebangs/directives/pragmas.
  */
 export class ValueImportTracker {
   readonly #scope: DiScope;
-  readonly #coreByName = new Map<string, string>();
   readonly #aliasedByKey = new Map<string, string>();
   readonly #extraImportLines: string[] = [];
   #counter = 0;
@@ -828,16 +911,7 @@ export class ValueImportTracker {
     this.#scope = scope;
   }
 
-  importValue(anchorNode: ts.Node, exportedName: string, specifier: string): string {
-    const existingSpec = this.#coreByName.get(exportedName);
-    if (existingSpec === specifier) {
-      return `${REWRITE_IMPORT_PREFIX}${exportedName}`;
-    }
-    if (existingSpec === undefined && !RESERVED_REWRITE_IMPORT_NAMES.has(exportedName)) {
-      this.#coreByName.set(exportedName, specifier);
-      this.#scope.core.importName(anchorNode, exportedName, specifier);
-      return `${REWRITE_IMPORT_PREFIX}${exportedName}`;
-    }
+  importValue(exportedName: string, specifier: string): string {
     const pairKey = `${specifier}\0${exportedName}`;
     const existingAlias = this.#aliasedByKey.get(pairKey);
     if (existingAlias !== undefined) return existingAlias;
@@ -850,7 +924,9 @@ export class ValueImportTracker {
 
   toEdits(): RewriteEdit[] {
     if (this.#extraImportLines.length === 0) return [];
-    return [{ start: 0, end: 0, expect: '', text: `${this.#extraImportLines.join('\n')}\n` }];
+    const at = importInsertOffset(this.#scope.ts, this.#scope.file);
+    const prefix = at > 0 && !LINE_BREAKS.includes(this.#scope.file.text.charAt(at - 1)) ? '\n' : '';
+    return [{ start: at, end: at, expect: '', text: `${prefix}${this.#extraImportLines.join('\n')}\n` }];
   }
 }
 
@@ -1083,7 +1159,7 @@ function resolveExternalPackageSpecifier(pkgInfo: OwningPackageInfo, declFileNam
       ? { '.': pkgInfo.exports }
       : (pkgInfo.exports as Record<string, unknown>);
 
-  const isSourceTs = /\.[cm]?ts$/.test(relFile) && !/\.d\.[cm]?ts$/.test(relFile);
+  const isSourceTs = isNonDeclarationTsPath(relFile);
   for (const [key, entry] of Object.entries(map)) {
     for (const target of collectExportTargetStrings(entry)) {
       if (!target.startsWith('./')) continue;
@@ -1249,9 +1325,13 @@ function findValueReexportInEntryFile(
   return undefined;
 }
 
+function isNonDeclarationTsPath(filePath: string): boolean {
+  return /\.(?:[cm]?ts|tsx)$/.test(filePath) && !/\.d\.[cm]?ts$/.test(filePath);
+}
+
 /**
  * Resolves a public package specifier & exported name for an external package that re-exports `targetExportName`
- * from an internal declaration file (e.g. `@hyperts/di` re-exporting `LazyModuleLoader` from `dist/lazy.d.ts` via `dist/index.d.ts`).
+ * from an internal declaration or workspace source file.
  */
 function resolveExternalPackageReexport(
   ts: DiScope['ts'],
@@ -1268,21 +1348,31 @@ function resolveExternalPackageReexport(
       ? { '.': pkgInfo.exports }
       : (pkgInfo.exports as Record<string, unknown>);
 
+  const isSourceTs = isNonDeclarationTsPath(canonDecl);
   const canonPkgRoot = canonicalPath(pkgInfo.root);
   for (const subpath of Object.keys(map)) {
     if (subpath.includes('*')) continue;
     const runtimeTarget = resolveExportSubpath(map, subpath, EXPORT_RUNTIME_CONDITIONS);
     if (runtimeTarget === null || runtimeTarget === undefined) continue;
-    const entryTarget = resolveExportSubpath(map, subpath, EXPORT_IMPORT_CONDITIONS);
-    if (entryTarget === null || entryTarget === undefined) continue;
-    const entryPath = resolveExistingEntryFile(canonPkgRoot, entryTarget);
-    if (entryPath === undefined) continue;
-    const reexportedAs = findValueReexportInEntryFile(ts, entryPath, canonDecl, targetExportName);
-    if (reexportedAs !== undefined) {
-      return {
-        specifier: subpath === '.' ? pkgInfo.name : `${pkgInfo.name}/${subpath.slice(2)}`,
-        exportedName: reexportedAs,
-      };
+    const entryTargets: string[] = [];
+    const importTarget = resolveExportSubpath(map, subpath, EXPORT_IMPORT_CONDITIONS);
+    if (importTarget !== null && importTarget !== undefined) entryTargets.push(importTarget);
+    if (isSourceTs) {
+      const sourceTarget = resolveExportSubpath(map, subpath, EXPORT_SOURCE_CONDITIONS);
+      if (sourceTarget !== null && sourceTarget !== undefined && !entryTargets.includes(sourceTarget)) {
+        entryTargets.push(sourceTarget);
+      }
+    }
+    for (const entryTarget of entryTargets) {
+      const entryPath = resolveExistingEntryFile(canonPkgRoot, entryTarget);
+      if (entryPath === undefined) continue;
+      const reexportedAs = findValueReexportInEntryFile(ts, entryPath, canonDecl, targetExportName);
+      if (reexportedAs !== undefined) {
+        return {
+          specifier: subpath === '.' ? pkgInfo.name : `${pkgInfo.name}/${subpath.slice(2)}`,
+          exportedName: reexportedAs,
+        };
+      }
     }
   }
   return undefined;
@@ -1300,11 +1390,30 @@ function isExportSymbolTypeOnly(ts: DiScope['ts'], exp: ts.Symbol): boolean {
   });
 }
 
-function enclosingNamespacesOf(ts: DiScope['ts'], decl: ts.Declaration): ts.ModuleDeclaration[] {
+function isAncestorNode(ancestor: ts.Node, node: ts.Node): boolean {
+  let current: ts.Node | undefined = node;
+  while (current !== undefined) {
+    if (current === ancestor) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
+/**
+ * Returns the chain of enclosing identifier-named namespaces for `decl`, or `undefined` if `decl` is
+ * inside an ambient module (`declare module 'pkg'`), `declare global`, or non-`.d.ts` `declare namespace`.
+ */
+function enclosingNamespacesOf(
+  ts: DiScope['ts'],
+  decl: ts.Declaration,
+  isDeclarationFile: boolean,
+): ts.ModuleDeclaration[] | undefined {
   const namespaces: ts.ModuleDeclaration[] = [];
   let current: ts.Node | undefined = decl.parent;
   while (current !== undefined) {
     if (ts.isModuleDeclaration(current)) {
+      if (!ts.isIdentifier(current.name)) return undefined;
+      if (!isDeclarationFile && hasDeclareModifier(ts, current)) return undefined;
       namespaces.push(current);
     }
     current = current.parent;
@@ -1314,8 +1423,28 @@ function enclosingNamespacesOf(ts: DiScope['ts'], decl: ts.Declaration): ts.Modu
 }
 
 /**
+ * Checks whether `memberName` is value-exported from `parentNs`, supporting `.ts` namespaces,
+ * shorthand `namespace A.B`, and `tsc`-emitted `.d.ts` ambient namespaces (`export declare namespace Ns { class Cls {} }`).
+ */
+function isNamespaceMemberValueExported(
+  ts: DiScope['ts'],
+  checker: ts.TypeChecker,
+  parentNs: ts.ModuleDeclaration,
+  memberName: string,
+  memberDecl: ts.Declaration,
+): boolean {
+  const parentSym = checker.getSymbolAtLocation(parentNs.name);
+  if (parentSym !== undefined) {
+    const exported = checker.tryGetMemberInModuleExports(memberName, parentSym);
+    return exported !== undefined && !isExportSymbolTypeOnly(ts, exported);
+  }
+  return (ts.getModifiers(memberDecl) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+/**
  * Resolves a runtime value expression for `classSym` directly from its declaring module (or public package entrypoint),
- * handling namespaced classes, `export type` declarations, external subpath re-exports, and `core.importName` collisions.
+ * handling namespaced classes, `.d.ts` ambient namespaces, `export type` declarations, external subpath re-exports,
+ * and `ValueImportTracker` deduplication.
  */
 function importClassValueFromDecl(
   scope: DiScope,
@@ -1328,31 +1457,42 @@ function importClassValueFromDecl(
   if (decl === undefined) return undefined;
   const declFile = decl.getSourceFile();
 
-  const namespaces = enclosingNamespacesOf(ts, decl);
+  // Ambient `declare class` inside a non-`.d.ts` source file has no emitted runtime binding.
+  if (!declFile.isDeclarationFile && hasDeclareModifier(ts, decl)) return undefined;
+
+  const namespaces = enclosingNamespacesOf(ts, decl, declFile.isDeclarationFile);
+  if (namespaces === undefined) return undefined;
+
+  // Every nested namespace and the class inside a namespace must be value-exported from its parent namespace.
+  for (let idx = 0; idx < namespaces.length; idx += 1) {
+    const parentNs = namespaces[idx];
+    if (parentNs === undefined) return undefined;
+    const nextNs = namespaces[idx + 1];
+    const memberName = nextNs !== undefined ? nextNs.name.text : classSym.getName();
+    const memberDecl: ts.Declaration = nextNs ?? decl;
+    if (!isNamespaceMemberValueExported(ts, checker, parentNs, memberName, memberDecl)) {
+      return undefined;
+    }
+  }
+
   const memberSuffix = namespaces.length > 0
     ? `.${[...namespaces.slice(1).map((ns) => ns.name.text), classSym.getName()].join('.')}`
     : '';
+  const topDecl: ts.Declaration = namespaces[0] ?? decl;
 
   if (declFile === file) {
-    // Same-file declaration: return qualified namespace path (`AuthNs.Verifier` or `Verifier`).
-    for (const innerNs of namespaces.slice(1)) {
-      if (!(ts.getModifiers(innerNs) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return undefined;
-    }
-    if (namespaces.length > 0 && !(ts.getModifiers(decl) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+    // Same-file declaration must be a class/namespace statement lexically enclosing `anchorNode`.
+    if (namespaces.length === 0 && !ts.isClassDeclaration(decl)) return undefined;
+    const parent = topDecl.parent;
+    if (
+      (!ts.isSourceFile(parent) && !ts.isBlock(parent) && !ts.isModuleBlock(parent))
+      || !isAncestorNode(parent, anchorNode)
+    ) {
       return undefined;
     }
     return namespaces.length > 0 ? `${namespaces[0]?.name.text ?? ''}${memberSuffix}` : classSym.getName();
   }
 
-  // Cross-file declaration: every nested namespace and the class inside a namespace must be exported.
-  for (const innerNs of namespaces.slice(1)) {
-    if (!(ts.getModifiers(innerNs) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return undefined;
-  }
-  if (namespaces.length > 0 && !(ts.getModifiers(decl) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
-    return undefined;
-  }
-
-  const topDecl: ts.Declaration = namespaces[0] ?? decl;
   const topSym = namespaces[0] !== undefined
     ? (checker.getSymbolAtLocation(namespaces[0].name) ?? classSym)
     : classSym;
@@ -1400,7 +1540,7 @@ function importClassValueFromDecl(
   }
   if (specifier === undefined) return undefined;
 
-  const binding = valueImports.importValue(anchorNode, exportedName, specifier);
+  const binding = valueImports.importValue(exportedName, specifier);
   return `${binding}${memberSuffix}`;
 }
 

@@ -38,10 +38,11 @@ import {
   collectClassHierarchy,
   ImportTypePromoter,
   resolveBindTypeArgument,
+  resolveImplementedClassToken,
   resolveParameterToken,
   ValueImportTracker,
   type ParamToken,
-  type ProvidedToken,
+  type ResolvedProvidedToken,
 } from './di-types.ts';
 
 function insertion(at: number, text: string): RewriteEdit {
@@ -95,8 +96,8 @@ function emitParamToken(scope: DiScope, param: ts.ParameterDeclaration, token: P
   }
 }
 
-/** Formats one `ProvidedToken` into emitted TypeScript source and registers required helper imports. */
-function emitProvidedToken(scope: DiScope, cls: ts.ClassDeclaration, token: ProvidedToken): string {
+/** Formats one resolved `ResolvedProvidedToken` into emitted TypeScript source and registers required helper imports. */
+function emitProvidedToken(scope: DiScope, cls: ts.ClassDeclaration, token: ResolvedProvidedToken): string {
   switch (token.kind) {
     case 'lifecycle':
       scope.core.importName(cls, token.hookName, DI_RUNTIME_MODULE);
@@ -189,7 +190,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     const className = cls.name?.text;
     const displayName = className ?? '<anonymous>';
     const ownCtor = findExplicitConstructor(ts, cls);
-    const hierarchy = collectClassHierarchy(scope, cls, promoter, valueImports);
+    const hierarchy = collectClassHierarchy(scope, cls);
 
     // RUNDI1003: `@Module` class cannot have own or inherited constructor parameters.
     if (findDiDecorator(scope, cls, 'Module') !== undefined && hierarchy.effectiveConstructorParamCount > 0) {
@@ -291,12 +292,24 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     }
 
     if (hierarchy.provides.length > 0) {
-      const renderedProvides = hierarchy.provides.map((token) => {
-        if (token.kind === 'class-value') {
-          referencedLocalIds.add(rootIdentifierOf(token.expression));
+      const renderedProvides: string[] = [];
+      const seenProvidedClassExprs = new Set<string>();
+      const seenProvidedTypeKeys = new Set<string>();
+      for (const token of hierarchy.provides) {
+        const resolvedToken: ResolvedProvidedToken =
+          token.kind === 'implemented-class'
+            ? resolveImplementedClassToken(scope, cls, token, promoter, valueImports)
+            : token;
+        if (resolvedToken.kind === 'class-value') {
+          if (seenProvidedClassExprs.has(resolvedToken.expression)) continue;
+          seenProvidedClassExprs.add(resolvedToken.expression);
+          referencedLocalIds.add(rootIdentifierOf(resolvedToken.expression));
+        } else if (resolvedToken.kind === 'type-id') {
+          if (seenProvidedTypeKeys.has(resolvedToken.key)) continue;
+          seenProvidedTypeKeys.add(resolvedToken.key);
         }
-        return emitProvidedToken(scope, cls, token);
-      });
+        renderedProvides.push(emitProvidedToken(scope, cls, resolvedToken));
+      }
       fields.push(`provides: [${renderedProvides.join(', ')}]`);
     }
 

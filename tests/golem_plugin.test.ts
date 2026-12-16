@@ -714,7 +714,7 @@ export class Consumer {
 
   assert.ok(code.includes("import { UserRepo, type IUnused } from './repo.js';"), code);
   assert.ok(code.includes("import type { BarrelRepo } from './barrel.js';"), `export type barrel must not be promoted:\n${code}`);
-  assert.ok(code.includes('params: [UserRepo, __golem_BarrelRepo, __golem_UserRepo]'), code);
+  assert.ok(code.includes('params: [UserRepo, __golem_di_1_BarrelRepo, __golem_di_2_UserRepo]'), code);
 });
 
 test('generic interface alias type UserRepo = IRepo<User> matches across bind, implements, and constructor', (t) => {
@@ -1296,15 +1296,15 @@ export class Consumer {
   const code = rewritten(root, result, 'consumer.ts');
 
   // 1) Subpath export resolves to '@acme/sdk/auth', NEVER bare '@acme/sdk'
-  assert.ok(code.includes("from '@acme/sdk/auth'"), code);
-  assert.ok(!code.includes("from '@acme/sdk'"), code);
+  assert.ok(code.includes('from "@acme/sdk/auth"'), code);
+  assert.ok(!code.includes('from "@acme/sdk"') && !code.includes("from '@acme/sdk'"), code);
 
   // 2) Unexported dist/secret.d.ts behind `export type` falls back to typeIdFor, NEVER emits broken import from '@acme/sealed'
   assert.ok(code.includes('__golem_typeIdFor("@acme/sealed/secret:SecretConn")'), code);
   assert.ok(!code.includes('__golem_SecretConn'), code);
 
   // 3) Symlinked workspace source package outside root resolves to '@acme/shared/logger', NEVER escaping '../../../'
-  assert.ok(code.includes("from '@acme/shared/logger'"), code);
+  assert.ok(code.includes('from "@acme/shared/logger"'), code);
   assert.ok(!code.includes('../../../'), code);
 });
 
@@ -1528,16 +1528,16 @@ export class Consumer {
   // 1) `export type { SecretService }` falls back to typeIdFor (never emits broken runtime import)
   assert.ok(code.includes('__golem_typeIdFor("src/internal.ts:SecretService")'), code);
   assert.ok(!code.includes('__golem_SecretService'), code);
-  // 2) Cross-file namespaced class imports AuthNs and accesses __golem_AuthNs.Verifier; same-file uses LocalNs.LocalInner
-  assert.ok(code.includes('__golem_AuthNs.Verifier'), code);
+  // 2) Cross-file namespaced class imports AuthNs via ValueImportTracker and accesses __golem_di_1_AuthNs.Verifier; same-file uses LocalNs.LocalInner
+  assert.ok(code.includes('__golem_di_1_AuthNs.Verifier'), code);
   assert.ok(!code.includes('__golem_Verifier'), code);
   assert.ok(code.includes('LocalNs.LocalInner'), code);
   // 3) External package value-re-exported from internal dist/lazy.d.ts resolves to '@acme/pkg'
-  assert.ok(code.includes("from '@acme/pkg'"), code);
-  assert.ok(code.includes('__golem_ReexportedLoader'), code);
-  // 4) Two modules exporting `Client` both resolve without RUNM1069 collision
-  assert.ok(code.includes('__golem_Client'), code);
-  assert.ok(code.includes('__golem_di_1_Client'), code);
+  assert.ok(code.includes('from "@acme/pkg"'), code);
+  assert.ok(code.includes('__golem_di_2_ReexportedLoader'), code);
+  // 4) Two modules exporting `Client` both resolve via distinct __golem_di_* bindings without RUNM1069 collision
+  assert.ok(code.includes('__golem_di_3_Client'), code);
+  assert.ok(code.includes('__golem_di_4_Client'), code);
 });
 
 test('2-hop compound generic extends/implements preserve outer substitutions and containsUnboundTypeParameter catches capturing aliases & structural object/fn args', (t) => {
@@ -1602,4 +1602,167 @@ export function badBindings<T>(
 
   const handlerLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(BaseHandler,')) ?? '';
   assert.ok(handlerLine.length > 0 && !handlerLine.includes('IHandler'), handlerLine);
+});
+
+test('non-DI classes implementing a class leave import type untouched and re-scanning implemented-class rewrites is idempotent', (t) => {
+  const root = diProject(t, {
+    'real.ts': `export class RealService { ping(): string { return 'ok'; } }
+export type RealAlias = RealService;
+`,
+    'plain-mock.ts': `import type { RealService } from './real.js';
+
+export class PlainMock implements RealService {
+  ping(): string { return 'mock'; }
+}
+`,
+    'di-fake.ts': `import { Injectable, describeClass } from '@hyperts/di';
+import type { RealAlias } from './real.js';
+
+@Injectable()
+export class AutoFake implements RealAlias {
+  ping(): string { return 'auto'; }
+}
+
+@Injectable()
+export class ManualFake implements RealAlias {
+  ping(): string { return 'manual'; }
+}
+describeClass(ManualFake, { hooks: [], factory: () => new ManualFake() });
+`,
+  });
+
+  const first = scanDi(root);
+  assert.deepEqual(first.diagnostics, []);
+
+  // Plain non-DI class must emit zero edits (no import type promotion, no generated imports).
+  assert.equal(first.files.get('src/plain-mock.ts'), undefined);
+
+  // AutoFake emits exactly one ValueImportTracker import; ManualFake is skipped.
+  const firstFakeCode = rewritten(root, first, 'di-fake.ts');
+  assert.equal((firstFakeCode.match(/__golem_di_1_RealService/g) ?? []).length, 2, firstFakeCode);
+  assert.ok(!firstFakeCode.includes('__golem_describeClass(ManualFake,'), firstFakeCode);
+
+  // Re-scanning the already-rewritten file must emit zero edits and zero diagnostics (no duplicate imports or reserved-prefix error).
+  writeFile(root, 'src/di-fake.ts', firstFakeCode);
+  const second = scanDi(root);
+  assert.deepEqual(second.diagnostics, []);
+  assert.equal(second.files.get('src/di-fake.ts'), undefined);
+});
+
+test('ValueImportTracker inserts after shebang, directive prologue, and file pragmas without colliding with core imports', (t) => {
+  const cliSource = `#!/usr/bin/env node
+'use strict';
+/// <reference types="node" />
+// @ts-check
+import { Injectable } from '@hyperts/di';
+import type { PgClient } from './pg.js';
+
+@Injectable()
+export class CliRunner {
+  constructor(readonly pg: PgClient) {}
+}
+`;
+  const root = diProject(t, {
+    'pg.ts': `export class Client {}
+export type PgClient = Client;
+`,
+    'cli.ts': cliSource,
+  });
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const fileScan = scanned(result, 'cli.ts');
+
+  // User class import is emitted strictly via ValueImportTracker (never registered on core.importName).
+  assert.ok(
+    fileScan.imports.every((imp) => imp.from === '@hyperts/di' || imp.from === '@hyperts/di/internal'),
+    JSON.stringify(fileScan.imports),
+  );
+
+  // ValueImportTracker inserts immediately after shebang + directive prologue + leading file pragmas.
+  const expectedOffset = cliSource.indexOf("import { Injectable }");
+  const diImportEdit = fileScan.edits.find((edit) => edit.text.includes('__golem_di_1_Client'));
+  assert.ok(diImportEdit !== undefined, JSON.stringify(fileScan.edits));
+  assert.equal(diImportEdit.start, expectedOffset);
+  assert.equal(diImportEdit.end, expectedOffset);
+});
+
+test('importClassValueFromDecl handles .d.ts ambient namespaces, rejects ambient/block-local same-file decls, and resolves workspace source re-exports', (t) => {
+  const root = diProject(t, {
+    'consumer.ts': `import { Injectable } from '@hyperts/di';
+import type { DtsAuth } from '@acme/dts-ns';
+import type { WsService } from '@acme/ws-src';
+
+declare class AmbientLocal {}
+declare namespace AmbientNs {
+  export class AmbientMember {}
+}
+type LocalAmbientAlias = AmbientLocal;
+type NsAmbientAlias = AmbientNs.AmbientMember;
+
+function makeBlockLocal() {
+  class BlockOnly {}
+  return new BlockOnly();
+}
+type BlockLocalAlias = ReturnType<typeof makeBlockLocal>;
+
+type DtsVerifierAlias = DtsAuth.Verifier;
+type WsAlias = WsService;
+
+@Injectable()
+export class Consumer {
+  constructor(
+    readonly dts: DtsVerifierAlias,
+    readonly ws: WsAlias,
+    readonly ambLocal: LocalAmbientAlias,
+    readonly ambNs: NsAmbientAlias,
+    readonly blockLocal: BlockLocalAlias,
+  ) {}
+}
+`,
+  });
+
+  // 1) tsc-emitted .d.ts ambient namespace (inner class has no `export` keyword)
+  writeFile(root, 'node_modules/@acme/dts-ns/package.json', JSON.stringify({
+    name: '@acme/dts-ns',
+    version: '1.0.0',
+    type: 'module',
+    exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
+  }));
+  writeFile(root, 'node_modules/@acme/dts-ns/dist/index.d.ts', 'export declare namespace DtsAuth {\n  class Verifier {}\n}\n');
+
+  // 2) Workspace package exposing `source` condition re-exporting from internal src/internal.ts
+  writeFile(root, 'node_modules/@acme/ws-src/package.json', JSON.stringify({
+    name: '@acme/ws-src',
+    version: '1.0.0',
+    type: 'module',
+    exports: { '.': { source: './src/index.ts', default: './dist/index.js' } },
+  }));
+  writeFile(root, 'node_modules/@acme/ws-src/src/internal.ts', 'export class WsService {}\n');
+  writeFile(root, 'node_modules/@acme/ws-src/src/index.ts', "export { WsService } from './internal.js';\n");
+
+  // Configure customConditions: ['source'] so TS resolves @acme/ws-src via src/index.ts
+  const tsconfigPath = path.join(root, 'tsconfig.json');
+  const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'));
+  tsconfig.compilerOptions.customConditions = ['source'];
+  fs.writeFileSync(tsconfigPath, JSON.stringify(tsconfig, null, 2));
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'consumer.ts');
+
+  // .d.ts ambient namespace resolves to runtime __golem_di_*_DtsAuth.Verifier
+  assert.ok(code.includes('import { DtsAuth as __golem_di_1_DtsAuth } from "@acme/dts-ns";'), code);
+  assert.ok(code.includes('__golem_di_1_DtsAuth.Verifier'), code);
+
+  // Workspace `source` re-export resolves to runtime __golem_di_*_WsService from "@acme/ws-src"
+  assert.ok(code.includes('import { WsService as __golem_di_2_WsService } from "@acme/ws-src";'), code);
+
+  // Same-file `declare class`, `declare namespace`, and out-of-scope block-local class fall back to typeIdFor
+  const descLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(Consumer,')) ?? '';
+  assert.ok(descLine.includes('__golem_typeIdFor("src/consumer.ts:AmbientLocal")'), descLine);
+  assert.ok(descLine.includes('__golem_typeIdFor("src/consumer.ts:AmbientNs.AmbientMember")'), descLine);
+  assert.ok(descLine.includes('__golem_typeIdFor("src/consumer.ts:BlockOnly")'), descLine);
+  assert.ok(!descLine.includes('AmbientNs.AmbientMember,'), descLine);
+  assert.ok(!descLine.includes(', BlockOnly'), descLine);
 });
