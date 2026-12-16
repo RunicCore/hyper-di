@@ -1,5 +1,6 @@
 // Transitive class/interface walking, deterministic TypeId key formatting, constructor parameter
 // token resolution, and deduplicated `import type` promotion for the @hyperts/di Golem plugin.
+import fs from 'node:fs';
 import path from 'node:path';
 import type * as ts from '@exprtlabs/golem/internal/ts';
 import { canonicalPath } from '@exprtlabs/golem/internal/plan-support';
@@ -167,7 +168,7 @@ function composeTypeSubst(
   const formals = declarationTypeParameters(ts, checker, targetSym);
   if (formals.length === 0) return parentSubst;
   const actuals = explicitTypeArguments(ts, checker, instantiatedType, targetSym);
-  const next = new Map<ts.Type, ts.Type>();
+  const next = new Map<ts.Type, ts.Type>(parentSubst);
   for (let i = 0; i < formals.length; i += 1) {
     const formal = formals[i];
     if (formal === undefined) continue;
@@ -183,12 +184,12 @@ function composeTypeSubst(
 
 /** Whether `type` (after `subst`) transitively contains any unbound non-`this` `TypeParameter`. */
 function containsUnboundTypeParameter(
-  ts: DiScope['ts'],
-  checker: ts.TypeChecker,
+  scope: DiScope,
   type: ts.Type,
   subst: TypeSubst = EMPTY_TYPE_SUBST,
   seen: Set<ts.Type> = new Set(),
 ): boolean {
+  const { ts, checker, file } = scope;
   const effective = applyTypeSubst(type, subst);
   if ((effective.flags & ts.TypeFlags.TypeParameter) !== 0 && checker.typeToString(effective) !== 'this') {
     return true;
@@ -197,12 +198,45 @@ function containsUnboundTypeParameter(
   seen.add(effective);
   if (effective.isUnion() || effective.isIntersection()) {
     for (const member of effective.types) {
-      if (containsUnboundTypeParameter(ts, checker, member, subst, seen)) return true;
+      if (containsUnboundTypeParameter(scope, member, subst, seen)) return true;
     }
     return false;
   }
-  for (const arg of explicitTypeArguments(ts, checker, effective)) {
-    if (containsUnboundTypeParameter(ts, checker, arg, subst, seen)) return true;
+  for (const arg of effective.aliasTypeArguments ?? []) {
+    if ((arg.flags & ts.TypeFlags.TypeParameter) !== 0 && checker.typeToString(arg) === 'this') continue;
+    if (containsUnboundTypeParameter(scope, arg, subst, seen)) return true;
+  }
+  for (const arg of checker.getTypeArguments(effective)) {
+    if ((arg.flags & ts.TypeFlags.TypeParameter) !== 0 && checker.typeToString(arg) === 'this') continue;
+    if (containsUnboundTypeParameter(scope, arg, subst, seen)) return true;
+  }
+  if ((effective.flags & ts.TypeFlags.Object) !== 0) {
+    const sym = effective.getSymbol();
+    const symName = sym?.getName();
+    const isAnonymousOrCallable = sym === undefined || symName === '__type' || symName === '__function';
+    if (isAnonymousOrCallable) {
+      for (const prop of checker.getPropertiesOfType(effective)) {
+        const propLoc = prop.valueDeclaration ?? prop.declarations?.[0] ?? file;
+        const propType = checker.getTypeOfSymbolAtLocation(prop, propLoc);
+        if (containsUnboundTypeParameter(scope, propType, subst, seen)) return true;
+      }
+      for (const sig of [...effective.getCallSignatures(), ...effective.getConstructSignatures()]) {
+        for (const p of sig.parameters) {
+          const pLoc = p.valueDeclaration ?? p.declarations?.[0] ?? file;
+          if (containsUnboundTypeParameter(scope, checker.getTypeOfSymbolAtLocation(p, pLoc), subst, seen)) {
+            return true;
+          }
+        }
+        if (containsUnboundTypeParameter(scope, checker.getReturnTypeOfSignature(sig), subst, seen)) {
+          return true;
+        }
+      }
+      for (const info of checker.getIndexInfosOfType(effective)) {
+        if (containsUnboundTypeParameter(scope, info.keyType, subst, seen) || containsUnboundTypeParameter(scope, info.valueType, subst, seen)) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -377,6 +411,7 @@ function formatTypeArgument(
 /** A token provided by a DI class (`provides: [...]`). */
 export type ProvidedToken =
   | { readonly kind: 'lifecycle'; readonly hookName: LifecycleInterfaceName }
+  | { readonly kind: 'class-value'; readonly expression: string }
   | { readonly kind: 'type-id'; readonly key: string };
 
 /** Result of walking a class's full transitive superclass chain and implemented interfaces. */
@@ -388,17 +423,40 @@ interface ClassHierarchyInfo {
   readonly undecoratedAncestors: readonly ts.ClassLikeDeclaration[];
 }
 
+/** Extracts the leftmost/qualified text of a heritage expression (`RealService`, `Ns.RealService`) as an `EntityName`-compatible target or `undefined`. */
+function heritageEntityReference(
+  ts: DiScope['ts'],
+  expr: ts.Expression | undefined,
+): { readonly leftmost: ts.Identifier; readonly segments: readonly string[]; readonly node: ts.Node } | undefined {
+  if (expr === undefined) return undefined;
+  const parts: string[] = [];
+  let current: ts.Expression = expr;
+  while (ts.isPropertyAccessExpression(current)) {
+    parts.push(current.name.text);
+    current = current.expression;
+  }
+  if (!ts.isIdentifier(current)) return undefined;
+  parts.push(current.text);
+  parts.reverse();
+  return { leftmost: current, segments: parts, node: expr };
+}
+
 /**
  * Walks `cls`, every transitive `extends` superclass, and every `implements` interface
  * (plus its transitive `extends` interfaces), propagating generic type-parameter substitutions
  * and recording cross-file dependencies via `core.readWrittenIn`.
  */
-export function collectClassHierarchy(scope: DiScope, cls: ts.ClassDeclaration): ClassHierarchyInfo {
+export function collectClassHierarchy(
+  scope: DiScope,
+  cls: ts.ClassDeclaration,
+  promoter: ImportTypePromoter,
+  valueImports: ValueImportTracker,
+): ClassHierarchyInfo {
   const { ts, checker, core } = scope;
   const visitedClasses = new Set<ts.ClassLikeDeclaration>();
   const classChain: Array<{ readonly decl: ts.ClassLikeDeclaration; readonly subst: TypeSubst }> = [];
 
-  const heritageTargetNode = (entry: ts.ExpressionWithTypeArguments): ts.Node | undefined => entry.expression;
+  const heritageTargetNode = (entry: ts.ExpressionWithTypeArguments): ts.Expression | undefined => entry.expression;
 
   const walkClass = (current: ts.ClassLikeDeclaration, currentSubst: TypeSubst): void => {
     if (visitedClasses.has(current)) return;
@@ -441,9 +499,15 @@ export function collectClassHierarchy(scope: DiScope, cls: ts.ClassDeclaration):
   const provides: ProvidedToken[] = [];
   const seenLifecycle = new Set<LifecycleInterfaceName>();
   const seenTypeKeys = new Set<string>();
+  const seenClassExprs = new Set<string>();
   const visitedInterfaceKeys = new Set<string>();
 
-  const walkInterface = (ifaceType: ts.Type, sym: ts.Symbol | undefined, subst: TypeSubst): void => {
+  const walkInterface = (
+    ifaceType: ts.Type,
+    sym: ts.Symbol | undefined,
+    subst: TypeSubst,
+    directHeritageExpr?: ts.Expression,
+  ): void => {
     const effectiveType = applyTypeSubst(ifaceType, subst);
     const resolved = nonSyntheticSymbol(resolveSymbol(checker, sym ?? effectiveType.aliasSymbol ?? effectiveType.getSymbol()));
     if (resolved === undefined) return;
@@ -465,9 +529,38 @@ export function collectClassHierarchy(scope: DiScope, cls: ts.ClassDeclaration):
       }
     } else if (
       isUserNamedTokenSymbol(ts, resolved, true)
-      && !containsUnboundTypeParameter(ts, checker, effectiveType, subst)
+      && !containsUnboundTypeParameter(scope, effectiveType, subst)
     ) {
-      if (!seenTypeKeys.has(visitKey)) {
+      // If a class implements another non-generic accessible class (`class Fake implements RealService`),
+      // emit the runtime class constructor token so it matches `bind<RealService>(Fake)` and `constructor(s: RealService)`.
+      const isNonGenericClass =
+        isClassSymbol(ts, resolved)
+        && explicitTypeArguments(ts, checker, effectiveType, resolved).length === 0;
+      let emittedClassToken = false;
+      if (isNonGenericClass) {
+        const directRef = directHeritageExpr !== undefined && directHeritageExpr.getSourceFile() === scope.file
+          ? heritageEntityReference(ts, directHeritageExpr)
+          : undefined;
+        let classExpression: string | undefined;
+        if (
+          directRef !== undefined
+          && resolvedSymbolAt(checker, directRef.node) === resolved
+          && !hasTypeOnlyExportHopBySegments(ts, checker, directRef.leftmost, directRef.segments)
+        ) {
+          promoter.promoteIdentifier(directRef.leftmost);
+          classExpression = directRef.segments.join('.');
+        } else {
+          classExpression = importClassValueFromDecl(scope, cls, resolved, valueImports);
+        }
+        if (classExpression !== undefined) {
+          emittedClassToken = true;
+          if (!seenClassExprs.has(classExpression)) {
+            seenClassExprs.add(classExpression);
+            provides.push({ kind: 'class-value', expression: classExpression });
+          }
+        }
+      }
+      if (!emittedClassToken && !seenTypeKeys.has(visitKey)) {
         seenTypeKeys.add(visitKey);
         provides.push({ kind: 'type-id', key: visitKey });
       }
@@ -505,7 +598,7 @@ export function collectClassHierarchy(scope: DiScope, cls: ts.ClassDeclaration):
         for (const base of clause.types) {
           const baseType = checker.getTypeAtLocation(base);
           if (explicitTypeArguments(ts, checker, baseType).length === 0) continue;
-          if (containsUnboundTypeParameter(ts, checker, baseType, currentSubst)) continue;
+          if (containsUnboundTypeParameter(scope, baseType, currentSubst)) continue;
           const target = heritageTargetNode(base);
           const baseSym = nonSyntheticSymbol(resolveSymbol(checker, baseType.getSymbol() ?? (target !== undefined ? resolvedSymbolAt(checker, target) : undefined)));
           if (baseSym !== undefined && isClassSymbol(ts, baseSym) && isUserNamedTokenSymbol(ts, baseSym, true)) {
@@ -523,7 +616,7 @@ export function collectClassHierarchy(scope: DiScope, cls: ts.ClassDeclaration):
         if (target !== undefined) core.readAliasChain(target);
         const ifaceType = checker.getTypeAtLocation(impl);
         const ifaceSym = resolveHeritageInterfaceSymbol(ts, checker, ifaceType, target);
-        walkInterface(ifaceType, ifaceSym, currentSubst);
+        walkInterface(ifaceType, ifaceSym, currentSubst, current === cls ? target : undefined);
       }
     }
   }
@@ -574,9 +667,13 @@ export class ImportTypePromoter {
 
   /** Promotes the local import binding for `entityName` to a runtime value import if it is type-only. */
   promoteEntityName(entityName: ts.EntityName): void {
+    this.promoteIdentifier(leftmostIdentifier(this.#scope.ts, entityName));
+  }
+
+  /** Promotes the local import binding for `ident` to a runtime value import if it is type-only. */
+  promoteIdentifier(ident: ts.Identifier): void {
     const { ts, checker, file } = this.#scope;
-    const leftmost = leftmostIdentifier(ts, entityName);
-    const localSymbol = checker.getSymbolAtLocation(leftmost);
+    const localSymbol = checker.getSymbolAtLocation(ident);
     for (const declaration of localSymbol?.declarations ?? []) {
       if (declaration.getSourceFile() !== file) continue;
 
@@ -703,24 +800,99 @@ function isExportDeclarationTypeOnly(ts: DiScope['ts'], decl: ts.ExportDeclarati
   return scanner.scan() === ts.SyntaxKind.ExportKeyword && scanner.scan() === ts.SyntaxKind.TypeKeyword;
 }
 
+/** Reserved `@hyperts/di` helper names registered via `core.importName`. */
+const RESERVED_REWRITE_IMPORT_NAMES: ReadonlySet<string> = new Set([
+  'describeClass',
+  'typeIdFor',
+  'bindId',
+  'diArg',
+  'OnModuleInit',
+  'OnApplicationBootstrap',
+  'OnModuleDestroy',
+  'BeforeApplicationShutdown',
+  'OnApplicationShutdown',
+]);
+
+/**
+ * Tracks cross-module class/namespace value imports emitted for one file so two modules exporting
+ * the same class name (or matching a `@hyperts/di` helper name) never collide with `RUNM1069` in `core.importName`.
+ */
+export class ValueImportTracker {
+  readonly #scope: DiScope;
+  readonly #coreByName = new Map<string, string>();
+  readonly #aliasedByKey = new Map<string, string>();
+  readonly #extraImportLines: string[] = [];
+  #counter = 0;
+
+  constructor(scope: DiScope) {
+    this.#scope = scope;
+  }
+
+  importValue(anchorNode: ts.Node, exportedName: string, specifier: string): string {
+    const existingSpec = this.#coreByName.get(exportedName);
+    if (existingSpec === specifier) {
+      return `${REWRITE_IMPORT_PREFIX}${exportedName}`;
+    }
+    if (existingSpec === undefined && !RESERVED_REWRITE_IMPORT_NAMES.has(exportedName)) {
+      this.#coreByName.set(exportedName, specifier);
+      this.#scope.core.importName(anchorNode, exportedName, specifier);
+      return `${REWRITE_IMPORT_PREFIX}${exportedName}`;
+    }
+    const pairKey = `${specifier}\0${exportedName}`;
+    const existingAlias = this.#aliasedByKey.get(pairKey);
+    if (existingAlias !== undefined) return existingAlias;
+    this.#counter += 1;
+    const alias = `${REWRITE_IMPORT_PREFIX}di_${this.#counter}_${exportedName}`;
+    this.#aliasedByKey.set(pairKey, alias);
+    this.#extraImportLines.push(`import { ${exportedName} as ${alias} } from ${JSON.stringify(specifier)};`);
+    return alias;
+  }
+
+  toEdits(): RewriteEdit[] {
+    if (this.#extraImportLines.length === 0) return [];
+    return [{ start: 0, end: 0, expect: '', text: `${this.#extraImportLines.join('\n')}\n` }];
+  }
+}
+
+function entityNameSegments(ts: DiScope['ts'], name: ts.EntityName): string[] {
+  const parts: string[] = [];
+  let current: ts.EntityName = name;
+  while (ts.isQualifiedName(current)) {
+    parts.push(current.right.text);
+    current = current.left;
+  }
+  parts.push(current.text);
+  parts.reverse();
+  return parts;
+}
+
 /**
  * Checks whether `entityName` crosses any `export type { ... }` / `export { type ... }` / `export type *`
  * barrel re-export hop between the current file and the class's declaring module.
  */
 function hasTypeOnlyExportHop(ts: DiScope['ts'], checker: ts.TypeChecker, entityName: ts.EntityName): boolean {
-  const leftmost = leftmostIdentifier(ts, entityName);
+  return hasTypeOnlyExportHopBySegments(ts, checker, leftmostIdentifier(ts, entityName), entityNameSegments(ts, entityName));
+}
+
+function hasTypeOnlyExportHopBySegments(
+  ts: DiScope['ts'],
+  checker: ts.TypeChecker,
+  leftmost: ts.Identifier,
+  segments: readonly string[],
+): boolean {
   const localSym = checker.getSymbolAtLocation(leftmost);
   if (localSym === undefined) return false;
 
   const checkModuleExport = (
     moduleSpecifier: ts.Expression,
     exportName: string,
+    tailSegments: readonly string[],
     visited: Set<string>,
   ): boolean => {
     const modSym = checker.getSymbolAtLocation(moduleSpecifier);
     if (modSym === undefined) return false;
     const modFile = modSym.declarations?.[0]?.getSourceFile();
-    const visitKey = `${modFile?.fileName ?? moduleSpecifier.getText()}:${exportName}`;
+    const visitKey = `${modFile?.fileName ?? moduleSpecifier.getText()}:${exportName}:${tailSegments.join('.')}`;
     if (visited.has(visitKey)) return false;
     visited.add(visitKey);
 
@@ -735,7 +907,18 @@ function hasTypeOnlyExportHop(ts: DiScope['ts'], checker: ts.TypeChecker, entity
             if (isExportDeclarationTypeOnly(ts, exportDecl)) return true;
             if (exportDecl.moduleSpecifier !== undefined) {
               const targetName = decl.propertyName?.text ?? decl.name.text;
-              if (checkModuleExport(exportDecl.moduleSpecifier, targetName, visited)) return true;
+              if (checkModuleExport(exportDecl.moduleSpecifier, targetName, tailSegments, visited)) return true;
+            }
+          }
+        } else if (ts.isNamespaceExport(decl)) {
+          const exportDecl = decl.parent;
+          if (exportDecl !== undefined && ts.isExportDeclaration(exportDecl)) {
+            if (isExportDeclarationTypeOnly(ts, exportDecl)) return true;
+            if (exportDecl.moduleSpecifier !== undefined && tailSegments.length > 0) {
+              const [nextSeg, ...rest] = tailSegments;
+              if (nextSeg !== undefined && checkModuleExport(exportDecl.moduleSpecifier, nextSeg, rest, visited)) {
+                return true;
+              }
             }
           }
         }
@@ -749,7 +932,7 @@ function hasTypeOnlyExportHop(ts: DiScope['ts'], checker: ts.TypeChecker, entity
         if (nextModSym === undefined) continue;
         if (checker.tryGetMemberInModuleExports(exportName, nextModSym) !== undefined) {
           if (isExportDeclarationTypeOnly(ts, stmt)) return true;
-          if (checkModuleExport(stmt.moduleSpecifier, exportName, visited)) return true;
+          if (checkModuleExport(stmt.moduleSpecifier, exportName, tailSegments, visited)) return true;
         }
       }
     }
@@ -763,15 +946,16 @@ function hasTypeOnlyExportHop(ts: DiScope['ts'], checker: ts.TypeChecker, entity
       const importDecl = clause !== undefined && ts.isImportClause(clause) ? clause.parent : undefined;
       if (importDecl !== undefined && ts.isImportDeclaration(importDecl)) {
         const importedName = decl.propertyName?.text ?? decl.name.text;
-        if (checkModuleExport(importDecl.moduleSpecifier, importedName, new Set())) return true;
+        if (checkModuleExport(importDecl.moduleSpecifier, importedName, segments.slice(1), new Set())) return true;
       }
     } else if (ts.isImportClause(decl) && ts.isImportDeclaration(decl.parent)) {
-      if (checkModuleExport(decl.parent.moduleSpecifier, 'default', new Set())) return true;
-    } else if (ts.isNamespaceImport(decl) && ts.isQualifiedName(entityName)) {
+      if (checkModuleExport(decl.parent.moduleSpecifier, 'default', segments.slice(1), new Set())) return true;
+    } else if (ts.isNamespaceImport(decl) && segments.length > 1) {
       const clause = decl.parent;
       const importDecl = ts.isImportClause(clause) ? clause.parent : undefined;
-      if (importDecl !== undefined && ts.isImportDeclaration(importDecl)) {
-        if (checkModuleExport(importDecl.moduleSpecifier, entityName.right.text, new Set())) return true;
+      const nextSeg = segments[1];
+      if (importDecl !== undefined && ts.isImportDeclaration(importDecl) && nextSeg !== undefined) {
+        if (checkModuleExport(importDecl.moduleSpecifier, nextSeg, segments.slice(2), new Set())) return true;
       }
     }
   }
@@ -779,6 +963,7 @@ function hasTypeOnlyExportHop(ts: DiScope['ts'], checker: ts.TypeChecker, entity
 }
 
 const EXPORT_IMPORT_CONDITIONS: ReadonlySet<string> = new Set(['types', 'import', 'node', 'default']);
+const EXPORT_RUNTIME_CONDITIONS: ReadonlySet<string> = new Set(['import', 'node', 'default']);
 const EXPORT_SOURCE_CONDITIONS: ReadonlySet<string> = new Set(['source', 'types', 'import', 'node', 'default']);
 
 function matchSingleStarPattern(pattern: string, value: string): string | undefined {
@@ -928,37 +1113,264 @@ function resolveExternalPackageSpecifier(pkgInfo: OwningPackageInfo, declFileNam
   return undefined;
 }
 
+function resolveExistingEntryFile(baseDir: string, relSpecifier: string): string | undefined {
+  const raw = path.resolve(baseDir, relSpecifier);
+  const candidates: string[] = [raw];
+  if (raw.endsWith('.js')) {
+    const stem = raw.slice(0, -3);
+    candidates.push(`${stem}.d.ts`, `${stem}.ts`, `${stem}.tsx`);
+  } else if (raw.endsWith('.mjs')) {
+    const stem = raw.slice(0, -4);
+    candidates.push(`${stem}.d.mts`, `${stem}.mts`);
+  } else if (raw.endsWith('.cjs')) {
+    const stem = raw.slice(0, -4);
+    candidates.push(`${stem}.d.cts`, `${stem}.cts`);
+  } else if (!path.extname(raw)) {
+    candidates.push(`${raw}.d.ts`, `${raw}.ts`, `${raw}.js`, path.join(raw, 'index.d.ts'), path.join(raw, 'index.ts'));
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return canonicalPath(candidate);
+  }
+  return undefined;
+}
+
+interface ScannedToken {
+  readonly kind: ts.SyntaxKind;
+  readonly text: string;
+}
+
+function scanAllTokens(ts: DiScope['ts'], text: string): ScannedToken[] {
+  const scanner = ts.createScanner(true, text);
+  const tokens: ScannedToken[] = [];
+  for (;;) {
+    const kind = scanner.scan();
+    const start = scanner.getTokenStart();
+    if (start >= text.length) break;
+    tokens.push({ kind, text: text.slice(start, scanner.getTokenEnd()) });
+  }
+  return tokens;
+}
+
+function unquoteStringToken(raw: string): string | undefined {
+  if (raw.length < 2) return undefined;
+  const quote = raw[0];
+  if ((quote !== '"' && quote !== "'") || raw[raw.length - 1] !== quote) return undefined;
+  return raw.slice(1, -1);
+}
+
 /**
- * Resolves a runtime value expression for `classSym` directly from its declaring module (importing it via `core.importName`
- * if declared in another file), bypassing `export type` barrels and type aliases while respecting package `exports` seals.
+ * Walks an external package's public entry declaration/source file via TypeScript's token scanner (zero regexes)
+ * to check whether it non-type-only re-exports `targetExportName` from `canonDeclFile`.
+ */
+function findValueReexportInEntryFile(
+  ts: DiScope['ts'],
+  entryFile: string,
+  canonDeclFile: string,
+  targetExportName: string,
+  visited: Set<string> = new Set(),
+  depth = 0,
+): string | undefined {
+  const canonEntry = canonicalPath(entryFile);
+  if (canonEntry === canonDeclFile) return targetExportName;
+  if (depth > 4) return undefined;
+  const visitKey = `${canonEntry}\0${targetExportName}`;
+  if (visited.has(visitKey)) return undefined;
+  visited.add(visitKey);
+
+  let content: string;
+  try {
+    content = fs.readFileSync(canonEntry, 'utf8');
+  } catch {
+    return undefined;
+  }
+
+  const tokens = scanAllTokens(ts, content);
+  const entryDir = path.dirname(canonEntry);
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i]?.kind !== ts.SyntaxKind.ExportKeyword) continue;
+    const next = tokens[i + 1];
+    if (next === undefined || next.kind === ts.SyntaxKind.TypeKeyword) continue;
+
+    // `export * from './mod.js'`
+    if (next.text === '*') {
+      const maybeFrom = tokens[i + 2];
+      const modLit = tokens[i + 3];
+      if (maybeFrom?.text === 'from' && modLit !== undefined) {
+        const modSpec = unquoteStringToken(modLit.text);
+        if (modSpec !== undefined && modSpec.startsWith('.')) {
+          const targetPath = resolveExistingEntryFile(entryDir, modSpec);
+          if (targetPath !== undefined) {
+            const found = findValueReexportInEntryFile(ts, targetPath, canonDeclFile, targetExportName, visited, depth + 1);
+            if (found !== undefined) return found;
+          }
+        }
+      }
+      continue;
+    }
+
+    // `export { A, B as C, type D } from './mod.js'`
+    if (next.text === '{') {
+      const specs: Array<{ readonly local: string; readonly exported: string; readonly typeOnly: boolean }> = [];
+      let j = i + 2;
+      while (j < tokens.length && tokens[j]?.text !== '}') {
+        let typeOnly = false;
+        if (tokens[j]?.kind === ts.SyntaxKind.TypeKeyword && tokens[j + 1]?.text !== 'as' && tokens[j + 1]?.text !== ',' && tokens[j + 1]?.text !== '}') {
+          typeOnly = true;
+          j += 1;
+        }
+        const localTok = tokens[j];
+        if (localTok === undefined || localTok.text === '}') break;
+        let exported = localTok.text;
+        j += 1;
+        if (tokens[j]?.text === 'as' && tokens[j + 1] !== undefined) {
+          exported = tokens[j + 1]?.text ?? exported;
+          j += 2;
+        }
+        specs.push({ local: localTok.text, exported, typeOnly });
+        if (tokens[j]?.text === ',') j += 1;
+      }
+      if (tokens[j]?.text === '}' && tokens[j + 1]?.text === 'from' && tokens[j + 2] !== undefined) {
+        const modSpec = unquoteStringToken(tokens[j + 2]?.text ?? '');
+        if (modSpec !== undefined && modSpec.startsWith('.')) {
+          const targetPath = resolveExistingEntryFile(entryDir, modSpec);
+          if (targetPath !== undefined) {
+            for (const spec of specs) {
+              if (spec.typeOnly || spec.exported === 'default') continue;
+              const found = findValueReexportInEntryFile(ts, targetPath, canonDeclFile, targetExportName, visited, depth + 1);
+              if (found !== undefined && found === spec.local) {
+                return spec.exported;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a public package specifier & exported name for an external package that re-exports `targetExportName`
+ * from an internal declaration file (e.g. `@hyperts/di` re-exporting `LazyModuleLoader` from `dist/lazy.d.ts` via `dist/index.d.ts`).
+ */
+function resolveExternalPackageReexport(
+  ts: DiScope['ts'],
+  pkgInfo: OwningPackageInfo,
+  declFileName: string,
+  targetExportName: string,
+): { readonly specifier: string; readonly exportedName: string } | undefined {
+  const canonDecl = canonicalPath(declFileName);
+  if (pkgInfo.exports === undefined || pkgInfo.exports === null) return undefined;
+  const map: Record<string, unknown> =
+    typeof pkgInfo.exports === 'string'
+    || Array.isArray(pkgInfo.exports)
+    || (typeof pkgInfo.exports === 'object' && !Object.keys(pkgInfo.exports).some((k) => k.startsWith('.')))
+      ? { '.': pkgInfo.exports }
+      : (pkgInfo.exports as Record<string, unknown>);
+
+  const canonPkgRoot = canonicalPath(pkgInfo.root);
+  for (const subpath of Object.keys(map)) {
+    if (subpath.includes('*')) continue;
+    const runtimeTarget = resolveExportSubpath(map, subpath, EXPORT_RUNTIME_CONDITIONS);
+    if (runtimeTarget === null || runtimeTarget === undefined) continue;
+    const entryTarget = resolveExportSubpath(map, subpath, EXPORT_IMPORT_CONDITIONS);
+    if (entryTarget === null || entryTarget === undefined) continue;
+    const entryPath = resolveExistingEntryFile(canonPkgRoot, entryTarget);
+    if (entryPath === undefined) continue;
+    const reexportedAs = findValueReexportInEntryFile(ts, entryPath, canonDecl, targetExportName);
+    if (reexportedAs !== undefined) {
+      return {
+        specifier: subpath === '.' ? pkgInfo.name : `${pkgInfo.name}/${subpath.slice(2)}`,
+        exportedName: reexportedAs,
+      };
+    }
+  }
+  return undefined;
+}
+
+function isExportSymbolTypeOnly(ts: DiScope['ts'], exp: ts.Symbol): boolean {
+  const decls = exp.declarations ?? [];
+  if (decls.length === 0) return false;
+  return decls.every((d) => {
+    if (!ts.isExportSpecifier(d)) return false;
+    if (isExportSpecifierTypeOnly(ts, d)) return true;
+    const namedExports = d.parent;
+    const exportDecl = ts.isNamedExports(namedExports) ? namedExports.parent : undefined;
+    return exportDecl !== undefined && ts.isExportDeclaration(exportDecl) && isExportDeclarationTypeOnly(ts, exportDecl);
+  });
+}
+
+function enclosingNamespacesOf(ts: DiScope['ts'], decl: ts.Declaration): ts.ModuleDeclaration[] {
+  const namespaces: ts.ModuleDeclaration[] = [];
+  let current: ts.Node | undefined = decl.parent;
+  while (current !== undefined) {
+    if (ts.isModuleDeclaration(current)) {
+      namespaces.push(current);
+    }
+    current = current.parent;
+  }
+  namespaces.reverse();
+  return namespaces;
+}
+
+/**
+ * Resolves a runtime value expression for `classSym` directly from its declaring module (or public package entrypoint),
+ * handling namespaced classes, `export type` declarations, external subpath re-exports, and `core.importName` collisions.
  */
 function importClassValueFromDecl(
   scope: DiScope,
   anchorNode: ts.Node,
   classSym: ts.Symbol,
+  valueImports: ValueImportTracker,
 ): string | undefined {
-  const { ts, checker, core, file, root } = scope;
+  const { ts, checker, file, root } = scope;
   const decl = classSym.declarations?.find((item) => ts.isClassLike(item)) ?? classSym.declarations?.[0];
   if (decl === undefined) return undefined;
   const declFile = decl.getSourceFile();
-  if (declFile === file) return classSym.getName();
 
-  // Determine the non-type-only named export in `declFile`.
-  const modifiers = ts.getModifiers(decl) ?? [];
-  const hasExport = modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-  const hasDefault = modifiers.some((m) => m.getText(declFile) === 'default');
-  let exportedName: string | undefined = hasExport && !hasDefault ? classSym.getName() : undefined;
+  const namespaces = enclosingNamespacesOf(ts, decl);
+  const memberSuffix = namespaces.length > 0
+    ? `.${[...namespaces.slice(1).map((ns) => ns.name.text), classSym.getName()].join('.')}`
+    : '';
+
+  if (declFile === file) {
+    // Same-file declaration: return qualified namespace path (`AuthNs.Verifier` or `Verifier`).
+    for (const innerNs of namespaces.slice(1)) {
+      if (!(ts.getModifiers(innerNs) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return undefined;
+    }
+    if (namespaces.length > 0 && !(ts.getModifiers(decl) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      return undefined;
+    }
+    return namespaces.length > 0 ? `${namespaces[0]?.name.text ?? ''}${memberSuffix}` : classSym.getName();
+  }
+
+  // Cross-file declaration: every nested namespace and the class inside a namespace must be exported.
+  for (const innerNs of namespaces.slice(1)) {
+    if (!(ts.getModifiers(innerNs) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return undefined;
+  }
+  if (namespaces.length > 0 && !(ts.getModifiers(decl) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+    return undefined;
+  }
+
+  const topDecl: ts.Declaration = namespaces[0] ?? decl;
+  const topSym = namespaces[0] !== undefined
+    ? (checker.getSymbolAtLocation(namespaces[0].name) ?? classSym)
+    : classSym;
+  const topName = namespaces[0] !== undefined ? namespaces[0].name.text : classSym.getName();
+
+  // Only treat `export` modifier on `topDecl` as a module export when `topDecl` is a direct top-level statement.
+  const topModifiers = ts.getModifiers(topDecl) ?? [];
+  const hasTopExport = ts.isSourceFile(topDecl.parent) && topModifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  const hasTopDefault = topModifiers.some((m) => m.getText(declFile) === 'default');
+  let exportedName: string | undefined = hasTopExport && !hasTopDefault ? topName : undefined;
 
   if (exportedName === undefined) {
     const modSym = checker.getSymbolAtLocation(declFile);
     if (modSym !== undefined) {
       for (const exp of checker.getExportsOfModule(modSym)) {
         if (exp.getName() === 'default') continue;
-        const isTypeOnlyExp = (exp.declarations ?? []).some(
-          (d) => ts.isExportSpecifier(d) && isExportSpecifierTypeOnly(ts, d),
-        );
-        if (isTypeOnlyExp) continue;
-        if (resolveSymbol(checker, exp) === classSym) {
+        if (isExportSymbolTypeOnly(ts, exp)) continue;
+        if (resolveSymbol(checker, exp) === topSym) {
           exportedName = exp.getName();
           break;
         }
@@ -977,12 +1389,19 @@ function importClassValueFromDecl(
     const pkgInfo = owningPackageInfo(checker, canonicalPath(declFile.fileName));
     if (pkgInfo !== undefined) {
       specifier = resolveExternalPackageSpecifier(pkgInfo, declFile.fileName);
+      if (specifier === undefined) {
+        const reexport = resolveExternalPackageReexport(ts, pkgInfo, declFile.fileName, exportedName);
+        if (reexport !== undefined) {
+          specifier = reexport.specifier;
+          exportedName = reexport.exportedName;
+        }
+      }
     }
   }
   if (specifier === undefined) return undefined;
 
-  core.importName(anchorNode, exportedName, specifier);
-  return `${REWRITE_IMPORT_PREFIX}${exportedName}`;
+  const binding = valueImports.importValue(anchorNode, exportedName, specifier);
+  return `${binding}${memberSuffix}`;
 }
 
 /** Shared runtime class-value expression resolver used by both `resolveParameterToken` and `resolveBindTypeArgument`. */
@@ -992,6 +1411,7 @@ function resolveClassValueExpression(
   refTypeName: ts.EntityName | undefined,
   classSym: ts.Symbol,
   promoter: ImportTypePromoter,
+  valueImports: ValueImportTracker,
 ): string | undefined {
   const { ts, checker, file } = scope;
   const refResolved = refTypeName !== undefined ? resolvedSymbolAt(checker, refTypeName) : undefined;
@@ -1000,7 +1420,7 @@ function resolveClassValueExpression(
     promoter.promoteEntityName(directClassRef);
     return directClassRef.getText(file);
   }
-  return importClassValueFromDecl(scope, anchorNode, classSym);
+  return importClassValueFromDecl(scope, anchorNode, classSym, valueImports);
 }
 
 /** Resolved constructor parameter token for `describeClass(..., { params: [...] })`. */
@@ -1052,8 +1472,9 @@ export function resolveParameterToken(
   scope: DiScope,
   param: ts.ParameterDeclaration,
   promoter: ImportTypePromoter,
+  valueImports: ValueImportTracker,
 ): ParamToken {
-  const { ts, checker, core, file } = scope;
+  const { ts, checker, core } = scope;
 
   // `@Inject(...)` owns the token at runtime.
   if (findDiDecorator(scope, param, 'Inject') !== undefined) {
@@ -1093,7 +1514,7 @@ export function resolveParameterToken(
     const typeArgs = explicitTypeArguments(ts, checker, effectiveType, classSym);
     const isGenericInstantiation =
       typeArgs.length > 0 || (refNode?.typeArguments !== undefined && refNode.typeArguments.length > 0);
-    const classExpression = resolveClassValueExpression(scope, param, refNode?.typeName, classSym, promoter);
+    const classExpression = resolveClassValueExpression(scope, param, refNode?.typeName, classSym, promoter, valueImports);
 
     if (isGenericInstantiation) {
       const key = formatTypeIdKey(scope, effectiveType, classSym);
@@ -1133,6 +1554,7 @@ export function resolveBindTypeArgument(
   scope: DiScope,
   call: ts.CallExpression,
   promoter: ImportTypePromoter,
+  valueImports: ValueImportTracker,
 ): BindTypeResolution {
   const { ts, checker, core, file } = scope;
   const firstTypeArg = call.typeArguments?.[0];
@@ -1157,7 +1579,7 @@ export function resolveBindTypeArgument(
     resolvedSym === undefined
     || isPrimitiveType(ts, checker, type)
     || !isUserNamedTokenSymbol(ts, resolvedSym, true)
-    || containsUnboundTypeParameter(ts, checker, type)
+    || containsUnboundTypeParameter(scope, type)
   ) {
     return {
       kind: 'invalid',
@@ -1172,7 +1594,7 @@ export function resolveBindTypeArgument(
 
   if (isClassSymbol(ts, resolvedSym)) {
     const isGeneric = explicitTypeArguments(ts, checker, type, resolvedSym).length > 0 || (typeNode.typeArguments?.length ?? 0) > 0;
-    const classExpression = resolveClassValueExpression(scope, call, typeNode.typeName, resolvedSym, promoter);
+    const classExpression = resolveClassValueExpression(scope, call, typeNode.typeName, resolvedSym, promoter, valueImports);
 
     if (!isGeneric && classExpression !== undefined) {
       return { kind: 'class-value', expression: classExpression };

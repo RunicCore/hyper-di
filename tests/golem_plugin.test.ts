@@ -1435,3 +1435,171 @@ export class AutoSvc {}
   const secondCode = rewritten(root, second, 'src/manual.ts');
   assert.equal((secondCode.match(/__golem_describeClass\(AutoSvc,/g) ?? []).length, 1, secondCode);
 });
+
+test('implements RealService emits class-value token in provides and defers forward-referenced class declarations', (t) => {
+  const root = diProject(t, {
+    'impl-class.ts': `import { Injectable, bind } from '@hyperts/di';
+
+@Injectable()
+export class FakeService implements RealService {
+  ping(): string { return 'fake'; }
+}
+
+@Injectable()
+export class RealService {
+  ping(): string { return 'real'; }
+}
+
+export const fakeBind = bind<RealService>(FakeService);
+`,
+  });
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'impl-class.ts');
+  const realDeclPos = code.indexOf('export class RealService');
+  const fakeDescPos = code.indexOf('__golem_describeClass(FakeService, { provides: [RealService],');
+  assert.ok(realDeclPos >= 0 && fakeDescPos > realDeclPos, code);
+  assert.ok(code.includes('({ provide: RealService, useClass: FakeService })'), code);
+});
+
+test('importClassValueFromDecl handles export type declarations, namespaced classes, external re-exported entrypoints, and same-name collisions', (t) => {
+  const root = diProject(t, {
+    'internal.ts': `class SecretService {}
+export type { SecretService };
+`,
+    'auth.ts': `export namespace AuthNs {
+  export class Verifier {}
+}
+export type SameFileVerifier = AuthNs.Verifier;
+`,
+    'pg.ts': `export class Client {}
+`,
+    'redis.ts': `export class Client {}
+`,
+    'aliases.ts': `import type { Client as PgC } from './pg.js';
+import type { Client as RedisC } from './redis.js';
+import type { AuthNs } from './auth.js';
+import type { ReexportedLoader } from '@acme/pkg';
+export type PgClient = PgC;
+export type RedisClient = RedisC;
+export type AuthVerifier = AuthNs.Verifier;
+export type LoaderAlias = ReexportedLoader;
+`,
+    'consumer.ts': `import { Injectable } from '@hyperts/di';
+import type { SecretService } from './internal.js';
+import type { AuthVerifier, LoaderAlias, PgClient, RedisClient } from './aliases.js';
+
+export namespace LocalNs {
+  export class LocalInner {}
+}
+type LocalAlias = LocalNs.LocalInner;
+
+@Injectable()
+export class Consumer {
+  constructor(
+    readonly secret: SecretService,
+    readonly auth: AuthVerifier,
+    readonly local: LocalAlias,
+    readonly loader: LoaderAlias,
+    readonly pg: PgClient,
+    readonly redis: RedisClient,
+  ) {}
+}
+`,
+  });
+
+  // External package whose public '.' entry (`dist/index.d.ts`) value-re-exports a class declared in internal `dist/lazy.d.ts`
+  writeFile(root, 'node_modules/@acme/pkg/package.json', JSON.stringify({
+    name: '@acme/pkg',
+    version: '1.0.0',
+    type: 'module',
+    exports: {
+      '.': { types: './dist/index.d.ts', default: './dist/index.js' },
+    },
+  }));
+  writeFile(root, 'node_modules/@acme/pkg/dist/lazy.d.ts', 'export declare class ReexportedLoader {}\n');
+  writeFile(root, 'node_modules/@acme/pkg/dist/index.d.ts', "export { ReexportedLoader } from './lazy.js';\n");
+
+  const result = scanDi(root);
+  assert.deepEqual(result.diagnostics, []);
+  const code = rewritten(root, result, 'consumer.ts');
+
+  // 1) `export type { SecretService }` falls back to typeIdFor (never emits broken runtime import)
+  assert.ok(code.includes('__golem_typeIdFor("src/internal.ts:SecretService")'), code);
+  assert.ok(!code.includes('__golem_SecretService'), code);
+  // 2) Cross-file namespaced class imports AuthNs and accesses __golem_AuthNs.Verifier; same-file uses LocalNs.LocalInner
+  assert.ok(code.includes('__golem_AuthNs.Verifier'), code);
+  assert.ok(!code.includes('__golem_Verifier'), code);
+  assert.ok(code.includes('LocalNs.LocalInner'), code);
+  // 3) External package value-re-exported from internal dist/lazy.d.ts resolves to '@acme/pkg'
+  assert.ok(code.includes("from '@acme/pkg'"), code);
+  assert.ok(code.includes('__golem_ReexportedLoader'), code);
+  // 4) Two modules exporting `Client` both resolve without RUNM1069 collision
+  assert.ok(code.includes('__golem_Client'), code);
+  assert.ok(code.includes('__golem_di_1_Client'), code);
+});
+
+test('2-hop compound generic extends/implements preserve outer substitutions and containsUnboundTypeParameter catches capturing aliases & structural object/fn args', (t) => {
+  const root = diProject(t, {
+    'compound.ts': `import { Injectable, bind } from '@hyperts/di';
+
+export class User {}
+export class Box<X> { constructor(readonly value: X) {} }
+export interface IBase<B> { get(): B; }
+export interface IDerived<U> extends IBase<Box<U>> {}
+export interface IHandler<P> { handle(p: P): void; }
+
+export abstract class BaseRepo<T> implements IDerived<T> {
+  abstract get(): Box<T>;
+}
+
+@Injectable()
+export class PgUserRepo extends BaseRepo<User> {
+  get(): Box<User> { return new Box(new User()); }
+}
+
+export abstract class RootRepo<R> implements IBase<R> {
+  abstract get(): R;
+}
+export abstract class WrappedRepo<T> extends RootRepo<Box<T>> {}
+
+@Injectable()
+export class WrappedUserRepo extends WrappedRepo<User> {
+  get(): Box<User> { return new Box(new User()); }
+}
+
+@Injectable()
+export abstract class BaseHandler<T> implements IHandler<{ payload: T }> {
+  abstract handle(p: { payload: T }): void;
+}
+
+export function badBindings<T>(
+  C1: new () => IBase<T>,
+  C2: new () => IHandler<{ payload: T }>,
+  C3: new () => IHandler<(x: T) => void>,
+): unknown[] {
+  type Tagged<X> = IBase<T>;
+  return [
+    bind<Tagged<User>>(C1),
+    bind<IHandler<{ payload: T }>>(C2),
+    bind<IHandler<(x: T) => void>>(C3),
+  ];
+}
+`,
+  });
+
+  const result = scanDi(root);
+  const rundi1004 = result.diagnostics.filter((d) => d.code === 'RUNDI1004');
+  assert.equal(rundi1004.length, 3, result.diagnostics.map((d) => `${d.code}:${d.message}`).join('\n'));
+
+  const code = rewritten(root, result, 'compound.ts');
+  const pgLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(PgUserRepo,')) ?? '';
+  assert.ok(pgLine.includes('src/compound.ts:IBase<src/compound.ts:Box<src/compound.ts:User>>'), pgLine);
+
+  const wrappedLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(WrappedUserRepo,')) ?? '';
+  assert.ok(wrappedLine.includes('src/compound.ts:IBase<src/compound.ts:Box<src/compound.ts:User>>'), wrappedLine);
+
+  const handlerLine = code.split('\n').find((line) => line.startsWith('__golem_describeClass(BaseHandler,')) ?? '';
+  assert.ok(handlerLine.length > 0 && !handlerLine.includes('IHandler'), handlerLine);
+});

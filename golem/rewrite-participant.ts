@@ -39,6 +39,7 @@ import {
   ImportTypePromoter,
   resolveBindTypeArgument,
   resolveParameterToken,
+  ValueImportTracker,
   type ParamToken,
   type ProvidedToken,
 } from './di-types.ts';
@@ -100,6 +101,8 @@ function emitProvidedToken(scope: DiScope, cls: ts.ClassDeclaration, token: Prov
     case 'lifecycle':
       scope.core.importName(cls, token.hookName, DI_RUNTIME_MODULE);
       return `${REWRITE_IMPORT_PREFIX}${token.hookName}`;
+    case 'class-value':
+      return token.expression;
     case 'type-id':
       scope.core.importName(cls, 'typeIdFor', DI_INTERNAL_MODULE);
       return `${REWRITE_IMPORT_PREFIX}typeIdFor(${JSON.stringify(token.key)})`;
@@ -133,6 +136,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
   const edits: RewriteEdit[] = [];
   const diagnostics: GolemDiagnostic[] = [];
   const promoter = new ImportTypePromoter(scope);
+  const valueImports = new ValueImportTracker(scope);
 
   // Map non-declare class declarations per enclosing statement container (SourceFile, Block, or ModuleBlock)
   // so forward-referenced sibling classes initialize before describeClass without crossing later executable statements.
@@ -185,7 +189,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     const className = cls.name?.text;
     const displayName = className ?? '<anonymous>';
     const ownCtor = findExplicitConstructor(ts, cls);
-    const hierarchy = collectClassHierarchy(scope, cls);
+    const hierarchy = collectClassHierarchy(scope, cls, promoter, valueImports);
 
     // RUNDI1003: `@Module` class cannot have own or inherited constructor parameters.
     if (findDiDecorator(scope, cls, 'Module') !== undefined && hierarchy.effectiveConstructorParamCount > 0) {
@@ -275,7 +279,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     // Omit `params` when `cls` declares no constructor of its own so `@hyperts/di` inherits base class params.
     if (ownCtor !== undefined) {
       const renderedParams = ownCtor.parameters.map((param) => {
-        const token = resolveParameterToken(scope, param, promoter);
+        const token = resolveParameterToken(scope, param, promoter, valueImports);
         if (token.kind === 'class-value') {
           referencedLocalIds.add(rootIdentifierOf(token.expression));
         } else if (token.kind === 'type-id' && token.baseClassExpression !== undefined) {
@@ -287,7 +291,12 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     }
 
     if (hierarchy.provides.length > 0) {
-      const renderedProvides = hierarchy.provides.map((token) => emitProvidedToken(scope, cls, token));
+      const renderedProvides = hierarchy.provides.map((token) => {
+        if (token.kind === 'class-value') {
+          referencedLocalIds.add(rootIdentifierOf(token.expression));
+        }
+        return emitProvidedToken(scope, cls, token);
+      });
       fields.push(`provides: [${renderedProvides.join(', ')}]`);
     }
 
@@ -345,7 +354,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
       return;
     }
 
-    const resolved = resolveBindTypeArgument(scope, call, promoter);
+    const resolved = resolveBindTypeArgument(scope, call, promoter, valueImports);
     switch (resolved.kind) {
       case 'invalid':
         diagnostics.push(core.locate(call, CODE_INVALID_BIND_TYPE, resolved.reason, GolemDiagnosticSeverity.Error));
@@ -423,7 +432,7 @@ function rewriteFile(input: RewriteParticipantInput): RewriteParticipantResult {
     }
   }
 
-  edits.push(...promoter.toEdits());
+  edits.push(...valueImports.toEdits(), ...promoter.toEdits());
 
   return { edits, diagnostics };
 }
